@@ -124,6 +124,33 @@ class EnvironmentVariables {
   @IsOptional()
   PAYDUNYA_LIVE_TOKEN?: string;
 
+  // Agrégateur utilisé pour les NOUVEAUX paiements de loyer (2026-11-29 :
+  // compte PayDunya bloqué, FedaPay en relais). Les paiements déjà créés sont
+  // toujours revérifiés auprès de leur propre agrégateur. Abonnements et
+  // reversements automatiques restent sur PayDunya.
+  @IsIn(['paydunya', 'fedapay'])
+  @IsOptional()
+  PAYMENT_PROVIDER?: 'paydunya' | 'fedapay' = 'paydunya';
+
+  // FedaPay : clé SECRÈTE seulement (la clé publique ne sert qu'au paiement
+  // intégré dans le navigateur, non utilisé). Strict comme PAYDUNYA_MODE :
+  // une faute de frappe fait échouer le démarrage plutôt que d'envoyer une
+  // clé live au bac à sable, ou l'inverse.
+  @IsIn(['sandbox', 'live'])
+  @IsOptional()
+  FEDAPAY_ENVIRONMENT?: 'sandbox' | 'live' = 'sandbox';
+
+  @IsString()
+  @IsOptional()
+  FEDAPAY_SECRET_KEY?: string;
+
+  // Reversement automatique des loyers encaissés par FedaPay vers Mixx by
+  // Yas (argent réel) : désactivé tant que ce n'est pas exactement 'true',
+  // à n'activer qu'après un essai réussi dans le bac à sable FedaPay.
+  @IsIn(['true', 'false'])
+  @IsOptional()
+  FEDAPAY_AUTO_PAYOUTS?: 'true' | 'false' = 'false';
+
   // Frais de service payés par le locataire en plus du loyer (voir
   // src/common/utils/payment-fees.ts) : pourcentage du loyer + montant fixe.
   // À régler d'après la grille tarifaire PayDunya ; 0 par défaut = WARAH

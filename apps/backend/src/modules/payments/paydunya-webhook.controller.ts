@@ -1,4 +1,4 @@
-import { Controller, HttpCode, Post, Query } from '@nestjs/common';
+import { Body, Controller, HttpCode, Post, Query } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import { Public } from '../../common/decorators/public.decorator';
@@ -40,5 +40,16 @@ export class PaydunyaWebhookController {
       return this.subscriptionsService.handleSubscriptionInvoiceCallback(subscriptionInvoiceId);
     }
     return this.paymentsService.handlePaydunyaCallback(paymentId);
+  }
+
+  // Webhook FedaPay (2026-11-29) : à déclarer dans le tableau de bord FedaPay
+  // (Webhooks → URL <API_BASE_URL>/payments/webhooks/fedapay, événements
+  // transaction.*). Le corps n'est qu'un signal : PaymentsService relit la
+  // transaction chez FedaPay avant toute écriture.
+  @Public()
+  @Post('fedapay')
+  @HttpCode(200)
+  handleFedapay(@Body() body: unknown): Promise<{ status: string }> {
+    return this.paymentsService.handleFedapayWebhook(body);
   }
 }

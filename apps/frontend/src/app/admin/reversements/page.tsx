@@ -27,6 +27,8 @@ interface AdminPayout {
   completedAt: string | null;
   propertyLabel: string;
   beneficiary: { id: string; firstName: string; lastName: string; role: string };
+  // FEDAPAY : loyer encaissé par FedaPay, à reverser à la main.
+  provider?: 'PAYDUNYA' | 'FEDAPAY';
 }
 
 const ROLE_LABELS: Record<string, string> = { OWNER: 'Propriétaire', MANAGER: 'Gestionnaire' };
@@ -38,6 +40,9 @@ function fmtDate(s: string) {
 // Supervision des reversements de loyers (voir /architect reversement,
 // 2026-09-25) : un reversement en échec — solde PayDunya insuffisant, numéro
 // invalide... — reste visible ici jusqu'à relance manuelle par un admin.
+// Depuis le 2026-11-29, les loyers encaissés par FedaPay ne partent pas
+// automatiquement : l'admin les envoie lui-même (FedaPay, Flooz, Mixx,
+// PI-SPI), puis les marque envoyés avec la référence du transfert.
 export default function AdminPayoutsPage() {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState('all');
@@ -59,6 +64,29 @@ export default function AdminPayoutsPage() {
     },
     onError: (err: unknown) => toast.error(err instanceof Error ? err.message : 'Erreur lors de la relance'),
   });
+
+  const markSentMutation = useMutation({
+    mutationFn: ({ id, reference }: { id: string; reference: string }) =>
+      api.post(`/admin/payouts/${id}/mark-sent`, { reference }),
+    onSuccess: () => {
+      toast.success('Reversement marqué envoyé : le bénéficiaire est prévenu');
+      queryClient.invalidateQueries({ queryKey: ['admin-payouts'] });
+    },
+    onError: (err: unknown) => toast.error(err instanceof Error ? err.message : 'Erreur lors de l’enregistrement'),
+  });
+
+  function markSent(p: AdminPayout) {
+    const reference = window.prompt(
+      `Reversement de ${formatFcfa(p.amount)} à ${p.beneficiary.firstName} ${p.beneficiary.lastName}.\n` +
+        'Faites d’abord le transfert, puis collez ici sa référence (FedaPay, Flooz, Mixx ou PI-SPI) :',
+    );
+    if (reference === null) return;
+    if (reference.trim().length < 3) {
+      toast.error('Indiquez la référence du transfert (au moins 3 caractères)');
+      return;
+    }
+    markSentMutation.mutate({ id: p.id, reference: reference.trim() });
+  }
 
   return (
     <div>
@@ -117,13 +145,27 @@ export default function AdminPayoutsPage() {
                   </TableCell>
                   <TableCell>
                     <Badge tone={PAYOUT_STATUS_TONE[p.status]}>{PAYOUT_STATUS_LABELS[p.status]}</Badge>
+                    {p.provider === 'FEDAPAY' && p.status === 'PENDING' && (
+                      <div className="text-xs text-muted-foreground mt-1 max-w-[260px]">
+                        Encaissé par FedaPay : envoi automatique si Mixx by Yas, sinon à la main
+                      </div>
+                    )}
                     {p.lastError && p.status !== 'SUCCESS' && (
                       <div className="text-xs text-muted-foreground mt-1 max-w-[260px]">{p.lastError}</div>
                     )}
                   </TableCell>
                   <TableCell className="tabular-nums text-muted-foreground">{p.attempts}</TableCell>
                   <TableCell>
-                    {p.status === 'FAILED' && (
+                    {p.provider === 'FEDAPAY' && (p.status === 'PENDING' || p.status === 'FAILED') && (
+                      <Button
+                        size="sm"
+                        onClick={() => markSent(p)}
+                        loading={markSentMutation.isPending && markSentMutation.variables?.id === p.id}
+                      >
+                        Marquer comme reversé
+                      </Button>
+                    )}
+                    {p.status === 'FAILED' && p.provider !== 'FEDAPAY' && (
                       <Button
                         size="sm"
                         variant="outline"

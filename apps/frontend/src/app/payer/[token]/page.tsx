@@ -121,7 +121,7 @@ function PayActions({ token, view }: { token: string; view: PayLinkView }) {
     setError("");
     try {
       const { checkoutUrl } = await initiatePayLink(token, operator);
-      // Page PayDunya : le payeur y valide avec son code Mobile Money.
+      // Page de paiement de l’agrégateur (FedaPay ou PayDunya) : le payeur y valide avec son code Mobile Money.
       window.location.assign(checkoutUrl);
     } catch (err) {
       setError(payLinkErrorMessage(err));
@@ -160,7 +160,7 @@ function PayActions({ token, view }: { token: string; view: PayLinkView }) {
         </p>
       )}
       <p className="payer-footnote">
-        La page sécurisée de PayDunya va s&apos;ouvrir : vous y validerez avec votre code Mobile Money.
+        La page de paiement sécurisée va s&apos;ouvrir : vous y validerez avec votre code Mobile Money.
       </p>
     </div>
   );
