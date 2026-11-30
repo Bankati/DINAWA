@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { Payment, Prisma, ScheduleEntryStatus } from '@prisma/client';
+import { Payment, PaymentProvider, Prisma, ScheduleEntryStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   canActOnProperty,
@@ -26,6 +26,7 @@ import { ListPaymentsQueryDto } from './dto/list-payments-query.dto';
 import { InitiatePaymentDto, PaydunyaPaymentMethod } from './dto/initiate-payment.dto';
 import { PAYMENT_CONFIRMED } from './payment.events';
 import { PaydunyaService, PaydunyaInvoiceStatus, PaydunyaError } from './paydunya.service';
+import { FedapayError, FedapayService } from './fedapay.service';
 import { PAYDUNYA_ABANDON_AFTER_MS, PAYDUNYA_MIN_INVOICE_FCFA } from '../../common/constants';
 import { formatPropertyLocation } from '../../common/utils/format-property-location';
 import { computeTenantFee } from '../../common/utils/payment-fees';
@@ -83,6 +84,31 @@ export type PaydunyaPaymentOptions = {
 // ailleurs (voir build-plan.md unité 16 : "dérivé en temps réel"). OVERDUE
 // reste hors périmètre ici : posé uniquement par le cron de l'unité 25
 // (non construite), jamais par un paiement.
+// Identifiant de transaction d'un événement webhook FedaPay. Le format du
+// corps n'est pas détaillé dans la doc (lue le 2026-11-29) : l'objet concerné
+// est sous `entity` (format des SDK officiels), on accepte aussi `data` et
+// `object` par prudence. Seuls des entiers positifs sont retenus.
+export function extractFedapayTransactionId(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const record = body as Record<string, unknown>;
+  for (const key of ['entity', 'data', 'object']) {
+    const inner = record[key];
+    if (inner && typeof inner === 'object') {
+      const id = (inner as Record<string, unknown>)['id'];
+      if ((typeof id === 'number' || typeof id === 'string') && /^\d+$/.test(String(id))) {
+        return String(id);
+      }
+    }
+  }
+  return null;
+}
+
+// Nom affiché dans les motifs de rejet (lus par le locataire et l'agence).
+const PROVIDER_LABEL: Record<PaymentProvider, string> = {
+  PAYDUNYA: 'PayDunya',
+  FEDAPAY: 'FedaPay',
+};
+
 function computeEntryStatus(paidAmount: number, expectedAmount: number): ScheduleEntryStatus {
   if (paidAmount <= 0) return 'PENDING';
   if (paidAmount >= expectedAmount) return 'PAID';
@@ -100,7 +126,14 @@ export class PaymentsService {
     private readonly events: EventEmitter2,
     private readonly paydunya: PaydunyaService,
     private readonly config: ConfigService,
+    private readonly fedapay: FedapayService,
   ) {}
+
+  // Agrégateur des NOUVEAUX paiements en ligne (variable PAYMENT_PROVIDER,
+  // 2026-11-29). Les paiements existants gardent le leur (Payment.provider).
+  private currentProvider(): PaymentProvider {
+    return this.config.get<string>('PAYMENT_PROVIDER') === 'fedapay' ? 'FEDAPAY' : 'PAYDUNYA';
+  }
 
   // Voir build-plan.md unité 19 — attestation directe par celui qui peut
   // agir sur le bien, jamais de passage par PENDING_CONFIRMATION (à
@@ -240,9 +273,18 @@ export class PaymentsService {
     // Un seul Payment PAYDUNYA_API PENDING à la fois par échéance (garanti par
     // l'index unique partiel `payments_schedule_entry_paydunya_pending_unique`,
     // migration 20260910...). Trois cas (durci en /review 2026-09-10) :
-    const existing = await this.prisma.payment.findFirst({
+    const provider = this.currentProvider();
+    let existing = await this.prisma.payment.findFirst({
       where: { scheduleEntryId: scheduleEntry.id, source: 'PAYDUNYA_API', status: 'PENDING' },
     });
+
+    // 0. Paiement en cours chez l'ANCIEN agrégateur (changement de
+    //    PAYMENT_PROVIDER, 2026-11-29) : son lien ne doit plus être rejoué.
+    //    On le revérifie d'abord (le locataire a pu le régler à l'instant),
+    //    puis on le clôt pour libérer l'échéance.
+    if (existing && (existing.provider ?? 'PAYDUNYA') !== provider) {
+      existing = await this.retireOtherProviderPayment(existing);
+    }
 
     // 1. Facture déjà créée chez PayDunya → on rejoue son URL telle quelle,
     //    SAUF si le solde restant a bougé depuis (paiement manuel partiel) —
@@ -269,6 +311,7 @@ export class PaymentsService {
           paymentMethod: options.paymentMethod,
           feeAmount,
           beneficiaryUserId,
+          provider,
         },
       });
     } else {
@@ -281,6 +324,7 @@ export class PaymentsService {
             scheduleEntryId: scheduleEntry.id,
             leaseId: scheduleEntry.leaseId,
             source: 'PAYDUNYA_API',
+            provider,
             status: 'PENDING',
             paymentMethod: options.paymentMethod,
             paidAmount: remaining,
@@ -302,16 +346,31 @@ export class PaymentsService {
 
     let invoice: { token: string; checkoutUrl: string };
     try {
-      invoice = await this.paydunya.createInvoice({
-        // Loyer + frais de service : seul le loyer est crédité à l'échéance
-        // et reversé (voir reconcilePaydunyaPayment()).
-        amount: remaining + feeAmount,
-        description: `WARAH — ${formatPropertyLocation(scheduleEntry.lease.property)}`,
-        paymentId: payment.id,
-        callbackUrl: `${apiBaseUrl}/payments/webhooks/paydunya?paymentId=${payment.id}`,
-        returnUrl: options.returnUrl,
-        cancelUrl: options.cancelUrl,
-      });
+      // Loyer + frais de service : seul le loyer est crédité à l'échéance
+      // et reversé (voir reconcilePaydunyaPayment()).
+      const amount = remaining + feeAmount;
+      const description = `WARAH — ${formatPropertyLocation(scheduleEntry.lease.property)}`;
+      if (provider === 'FEDAPAY') {
+        // FedaPay prévient par un webhook global (configuré dans son tableau
+        // de bord), pas par une URL par transaction : seule la page de
+        // retour du payeur est passée ici.
+        const checkout = await this.fedapay.createCheckout({
+          amount,
+          description,
+          paymentId: payment.id,
+          returnUrl: options.returnUrl,
+        });
+        invoice = { token: checkout.transactionId, checkoutUrl: checkout.checkoutUrl };
+      } else {
+        invoice = await this.paydunya.createInvoice({
+          amount,
+          description,
+          paymentId: payment.id,
+          callbackUrl: `${apiBaseUrl}/payments/webhooks/paydunya?paymentId=${payment.id}`,
+          returnUrl: options.returnUrl,
+          cancelUrl: options.cancelUrl,
+        });
+      }
     } catch (error) {
       // Aucune facture créée chez PayDunya — le Payment reste PENDING sans
       // transactionId ni URL ; le cron de réconciliation le rejettera passé
@@ -321,7 +380,7 @@ export class PaymentsService {
         error,
       );
       const message =
-        error instanceof PaydunyaError
+        error instanceof PaydunyaError || error instanceof FedapayError
           ? error.message
           : 'Le service de paiement est momentanément indisponible, réessayez dans quelques instants';
       throw new ServiceUnavailableException(message);
@@ -431,6 +490,32 @@ export class PaymentsService {
         error,
       );
     }
+  }
+
+  // Clôt un paiement en cours chez l'ancien agrégateur. Renvoie null si
+  // l'échéance est libérée, ou lève si ce paiement vient en fait d'aboutir.
+  private async retireOtherProviderPayment(existing: Payment): Promise<null> {
+    if (existing.transactionId) {
+      await this.reconcilePaydunyaPayment(existing.id);
+      const fresh = await this.prisma.payment.findUnique({
+        where: { id: existing.id },
+        select: { status: true },
+      });
+      if (fresh?.status === 'PAID') {
+        throw new ConflictException(
+          'Ce loyer vient d’être réglé par un paiement précédent : rechargez la page',
+        );
+      }
+    }
+    const label = PROVIDER_LABEL[existing.provider ?? 'PAYDUNYA'];
+    await this.prisma.payment.updateMany({
+      where: { id: existing.id, status: 'PENDING' },
+      data: {
+        status: 'REJECTED',
+        rejectionReason: `Paiement ${label} remplacé (changement de prestataire de paiement)`,
+      },
+    });
+    return null;
   }
 
   private async persistPaydunyaReference(
@@ -623,6 +708,33 @@ export class PaymentsService {
     return { status: 'ok' };
   }
 
+  // Webhook FedaPay (événements transaction.*, configuré dans le tableau de
+  // bord FedaPay). Comme pour PayDunya, le corps n'est qu'un signal « va
+  // vérifier » : on n'y lit que l'identifiant de transaction, puis le statut
+  // et le montant sont relus chez FedaPay avec notre clé secrète. Un faux
+  // appel ne peut donc rien valider. Toujours 200 (le cron rattrape).
+  async handleFedapayWebhook(body: unknown): Promise<{ status: string }> {
+    const transactionId = extractFedapayTransactionId(body);
+    if (!transactionId) {
+      this.logger.warn('[fedapay/webhook] événement sans identifiant de transaction — ignoré');
+      return { status: 'ignored' };
+    }
+    try {
+      const payment = await this.prisma.payment.findFirst({
+        where: { transactionId, provider: 'FEDAPAY', source: 'PAYDUNYA_API' },
+        select: { id: true },
+      });
+      if (!payment) {
+        this.logger.warn(`[fedapay/webhook] transaction=${transactionId} inconnue — ignorée`);
+        return { status: 'ignored' };
+      }
+      await this.reconcilePaydunyaPayment(payment.id);
+    } catch (error) {
+      this.logger.error(`[fedapay/webhook] échec inattendu pour transaction=${transactionId}`, error);
+    }
+    return { status: 'ok' };
+  }
+
   // Revérifie le statut réel d'un Payment PAYDUNYA_API auprès de PayDunya et
   // met à jour en conséquence — réutilisé par le webhook (immédiat) et
   // PaydunyaReconciliationTask (rattrapage périodique, voir /architect
@@ -645,6 +757,8 @@ export class PaymentsService {
     }
 
     const isAbandoned = Date.now() - payment.createdAt.getTime() > PAYDUNYA_ABANDON_AFTER_MS;
+    const provider: PaymentProvider = payment.provider ?? 'PAYDUNYA';
+    const label = PROVIDER_LABEL[provider];
 
     if (!payment.transactionId) {
       // Facture jamais créée chez PayDunya (échec réseau à l'initiation), ou
@@ -658,7 +772,7 @@ export class PaymentsService {
           data: {
             status: 'REJECTED',
             rejectionReason:
-              'Paiement PayDunya sans référence de transaction — incident technique, à relancer',
+              `Paiement ${label} sans référence de transaction — incident technique, à relancer`,
           },
         });
       }
@@ -669,7 +783,9 @@ export class PaymentsService {
     let confirmedAmount: number | null;
     try {
       ({ status: paydunyaStatus, amount: confirmedAmount } =
-        await this.paydunya.confirmInvoiceStatus(payment.transactionId));
+        provider === 'FEDAPAY'
+          ? await this.fedapay.getTransactionStatus(payment.transactionId)
+          : await this.paydunya.confirmInvoiceStatus(payment.transactionId));
     } catch (error) {
       this.logger.error(`[paydunya/reconcile] échec vérification pour payment=${paymentId}`, error);
       return; // on retentera au prochain webhook ou passage du cron
@@ -734,7 +850,7 @@ export class PaymentsService {
         where: { id: paymentId, status: 'PENDING' },
         data: {
           status: 'REJECTED',
-          rejectionReason: `Paiement PayDunya ${paydunyaStatus === 'cancelled' ? 'annulé' : 'échoué'}`,
+          rejectionReason: `Paiement ${label} ${paydunyaStatus === 'cancelled' ? 'annulé' : 'échoué'}`,
         },
       });
       return;
@@ -750,7 +866,7 @@ export class PaymentsService {
         where: { id: paymentId, status: 'PENDING' },
         data: {
           status: 'REJECTED',
-          rejectionReason: 'Paiement PayDunya non confirmé après 24h — expiré',
+          rejectionReason: `Paiement ${label} non confirmé après 24h — expiré`,
         },
       });
     }
@@ -814,7 +930,7 @@ export class PaymentsService {
   private assertConfirmable(payment: PaymentWithAccess): void {
     if (payment.source === 'PAYDUNYA_API') {
       throw new ForbiddenException(
-        'Un paiement PayDunya ne peut être confirmé ou rejeté manuellement',
+        'Un paiement en ligne ne peut être confirmé ou rejeté manuellement',
       );
     }
     if (payment.status !== 'PENDING_CONFIRMATION') {

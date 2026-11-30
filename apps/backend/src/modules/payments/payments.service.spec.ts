@@ -5,7 +5,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { PaymentsService } from './payments.service';
+import { PaymentsService, extractFedapayTransactionId } from './payments.service';
+import { FedapayError } from './fedapay.service';
 import { PAYMENT_CONFIRMED } from './payment.events';
 import { AuthenticatedUser } from '../../common/types/authenticated-user.type';
 import { CreateManualPaymentDto } from './dto/create-manual-payment.dto';
@@ -37,6 +38,7 @@ describe('PaymentsService', () => {
   let events: { emit: jest.Mock };
   let paydunya: { createInvoice: jest.Mock; confirmInvoiceStatus: jest.Mock };
   let config: { getOrThrow: jest.Mock; get: jest.Mock };
+  let fedapay: { createCheckout: jest.Mock; getTransactionStatus: jest.Mock };
 
   const owner = { id: 'owner-1', role: 'OWNER' } as AuthenticatedUser;
   const stranger = { id: 'stranger-1', role: 'OWNER' } as AuthenticatedUser;
@@ -124,6 +126,13 @@ describe('PaymentsService', () => {
       }),
       confirmInvoiceStatus: jest.fn().mockResolvedValue({ status: 'pending', amount: null }),
     };
+    fedapay = {
+      createCheckout: jest.fn().mockResolvedValue({
+        transactionId: '104857',
+        checkoutUrl: 'https://process.fedapay.com/tok-1',
+      }),
+      getTransactionStatus: jest.fn().mockResolvedValue({ status: 'pending', amount: null }),
+    };
     config = {
       getOrThrow: jest.fn((key: string) =>
         key === 'API_BASE_URL' ? 'http://localhost:3001/api' : 'http://localhost:3000',
@@ -138,6 +147,7 @@ describe('PaymentsService', () => {
       events as never,
       paydunya as never,
       config as never,
+      fedapay as never,
     );
   });
 
@@ -758,6 +768,192 @@ describe('PaymentsService', () => {
 
       await expect(service.reconcilePaydunyaPayment('payment-1')).resolves.toBeUndefined();
       expect(prisma.payment.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('FedaPay (agrégateur de relais, 2026-11-29)', () => {
+    const dto = { scheduleEntryId: 'entry-1', paymentMethod: 'TMONEY' as const };
+
+    beforeEach(() => {
+      config.get.mockImplementation((key: string) =>
+        key === 'PAYMENT_PROVIDER' ? 'fedapay' : undefined,
+      );
+      prisma.paymentScheduleEntry.findUnique.mockResolvedValue(makeScheduleEntry());
+    });
+
+    it('crée le paiement chez FedaPay (provider FEDAPAY), jamais chez PayDunya', async () => {
+      const result = await service.initiate(tenant, dto);
+
+      const [createArgs] = prisma.payment.create.mock.calls[0] as [
+        { data: { source: string; provider: string } },
+      ];
+      expect(createArgs.data).toMatchObject({ source: 'PAYDUNYA_API', provider: 'FEDAPAY' });
+      expect(fedapay.createCheckout).toHaveBeenCalledWith(
+        expect.objectContaining({ amount: 55000, paymentId: 'payment-1' }),
+      );
+      expect(paydunya.createInvoice).not.toHaveBeenCalled();
+      expect(prisma.payment.update).toHaveBeenCalledWith({
+        where: { id: 'payment-1' },
+        data: { transactionId: '104857', paydunyaCheckoutUrl: 'https://process.fedapay.com/tok-1' },
+      });
+      expect(result).toEqual({
+        paymentId: 'payment-1',
+        checkoutUrl: 'https://process.fedapay.com/tok-1',
+      });
+    });
+
+    it('clôt un paiement PayDunya encore en cours avant de passer par FedaPay', async () => {
+      prisma.payment.findFirst.mockResolvedValue(
+        makePayment({
+          source: 'PAYDUNYA_API',
+          status: 'PENDING',
+          provider: 'PAYDUNYA',
+          transactionId: 'pd-token-1',
+          paydunyaCheckoutUrl: 'https://paydunya.com/checkout/invoice/pd-token-1',
+          paidAmount: 55000,
+          feeAmount: 0,
+          createdAt: new Date(),
+        }),
+      );
+      // Revérification PayDunya : toujours en attente → le paiement est clos.
+      prisma.payment.findUnique
+        .mockResolvedValueOnce(
+          makePayment({ source: 'PAYDUNYA_API', status: 'PENDING', provider: 'PAYDUNYA', transactionId: 'pd-token-1', feeAmount: 0, createdAt: new Date() }),
+        )
+        .mockResolvedValueOnce({ status: 'PENDING' });
+
+      const result = await service.initiate(tenant, dto);
+
+      expect(paydunya.confirmInvoiceStatus).toHaveBeenCalledWith('pd-token-1');
+      expect(prisma.payment.updateMany).toHaveBeenCalledWith({
+        where: { id: 'payment-1', status: 'PENDING' },
+        data: {
+          status: 'REJECTED',
+          rejectionReason: 'Paiement PayDunya remplacé (changement de prestataire de paiement)',
+        },
+      });
+      expect(fedapay.createCheckout).toHaveBeenCalled();
+      expect(result.checkoutUrl).toBe('https://process.fedapay.com/tok-1');
+    });
+
+    it("refuse (409) si l'ancien paiement PayDunya vient en fait d'aboutir", async () => {
+      prisma.payment.findFirst.mockResolvedValue(
+        makePayment({ source: 'PAYDUNYA_API', status: 'PENDING', provider: 'PAYDUNYA', transactionId: 'pd-token-1' }),
+      );
+      prisma.payment.findUnique
+        .mockResolvedValueOnce(makePayment({ source: 'PAYDUNYA_API', status: 'PAID' }))
+        .mockResolvedValueOnce({ status: 'PAID' });
+
+      await expect(service.initiate(tenant, dto)).rejects.toThrow(ConflictException);
+      expect(fedapay.createCheckout).not.toHaveBeenCalled();
+    });
+
+    it('rejoue le lien FedaPay déjà créé pour la même échéance', async () => {
+      prisma.payment.findFirst.mockResolvedValue(
+        makePayment({
+          source: 'PAYDUNYA_API',
+          status: 'PENDING',
+          provider: 'FEDAPAY',
+          transactionId: '104857',
+          paydunyaCheckoutUrl: 'https://process.fedapay.com/tok-1',
+          paidAmount: 55000,
+        }),
+      );
+      const result = await service.initiate(tenant, dto);
+      expect(result.checkoutUrl).toBe('https://process.fedapay.com/tok-1');
+      expect(fedapay.createCheckout).not.toHaveBeenCalled();
+    });
+
+    it('lève ServiceUnavailableException avec le message FedaPay si la création échoue', async () => {
+      fedapay.createCheckout.mockRejectedValue(new FedapayError('FedaPay : Clé API invalide'));
+      await expect(service.initiate(tenant, dto)).rejects.toThrow('FedaPay : Clé API invalide');
+    });
+
+    it('réconcilie un paiement FedaPay auprès de FedaPay (montant FedaPay crédité)', async () => {
+      prisma.payment.findUnique.mockResolvedValue(
+        makePayment({
+          source: 'PAYDUNYA_API',
+          status: 'PENDING',
+          provider: 'FEDAPAY',
+          transactionId: '104857',
+          paidAmount: 55000,
+          feeAmount: 0,
+          createdAt: new Date(),
+        }),
+      );
+      fedapay.getTransactionStatus.mockResolvedValue({ status: 'completed', amount: 55000 });
+
+      await service.reconcilePaydunyaPayment('payment-1');
+
+      expect(fedapay.getTransactionStatus).toHaveBeenCalledWith('104857');
+      expect(paydunya.confirmInvoiceStatus).not.toHaveBeenCalled();
+      expect(events.emit).toHaveBeenCalledWith(PAYMENT_CONFIRMED, { paymentId: 'payment-1' });
+    });
+
+    it('nomme FedaPay dans le motif de rejet', async () => {
+      prisma.payment.findUnique.mockResolvedValue(
+        makePayment({ source: 'PAYDUNYA_API', status: 'PENDING', provider: 'FEDAPAY', transactionId: '104857', feeAmount: 0, createdAt: new Date() }),
+      );
+      fedapay.getTransactionStatus.mockResolvedValue({ status: 'failed', amount: null });
+      await service.reconcilePaydunyaPayment('payment-1');
+      expect(prisma.payment.updateMany).toHaveBeenCalledWith({
+        where: { id: 'payment-1', status: 'PENDING' },
+        data: { status: 'REJECTED', rejectionReason: 'Paiement FedaPay échoué' },
+      });
+    });
+
+    describe('handleFedapayWebhook', () => {
+      it("ignore un corps sans identifiant de transaction", async () => {
+        await expect(service.handleFedapayWebhook({ name: 'transaction.approved' })).resolves.toEqual({
+          status: 'ignored',
+        });
+        expect(prisma.payment.findFirst).not.toHaveBeenCalled();
+      });
+
+      it('ignore une transaction inconnue de WARAH', async () => {
+        prisma.payment.findFirst.mockResolvedValue(null);
+        await expect(
+          service.handleFedapayWebhook({ name: 'transaction.approved', entity: { id: 999 } }),
+        ).resolves.toEqual({ status: 'ignored' });
+        expect(prisma.payment.findFirst).toHaveBeenCalledWith({
+          where: { transactionId: '999', provider: 'FEDAPAY', source: 'PAYDUNYA_API' },
+          select: { id: true },
+        });
+      });
+
+      it('relit la transaction chez FedaPay au lieu de croire le corps reçu', async () => {
+        prisma.payment.findFirst.mockResolvedValue({ id: 'payment-1' });
+        prisma.payment.findUnique.mockResolvedValue(
+          makePayment({ source: 'PAYDUNYA_API', status: 'PENDING', provider: 'FEDAPAY', transactionId: '104857', feeAmount: 0, createdAt: new Date() }),
+        );
+        // Le corps dit « approuvé », FedaPay dit « en attente » : rien n'est validé.
+        await expect(
+          service.handleFedapayWebhook({
+            name: 'transaction.approved',
+            entity: { id: 104857, status: 'approved', amount: 55000 },
+          }),
+        ).resolves.toEqual({ status: 'ok' });
+        expect(fedapay.getTransactionStatus).toHaveBeenCalledWith('104857');
+        expect(events.emit).not.toHaveBeenCalled();
+      });
+
+      it('répond "ok" même si la réconciliation échoue en interne', async () => {
+        prisma.payment.findFirst.mockRejectedValue(new Error('DB down'));
+        await expect(
+          service.handleFedapayWebhook({ entity: { id: 104857 } }),
+        ).resolves.toEqual({ status: 'ok' });
+      });
+    });
+
+    it.each([
+      [{ entity: { id: 12 } }, '12'],
+      [{ data: { id: '34' } }, '34'],
+      [{ entity: { id: 'abc' } }, null],
+      [{ entity: { id: -1 } }, null],
+      [null, null],
+      ['texte', null],
+    ])('extractFedapayTransactionId(%p) → %p', (body, expected) => {
+      expect(extractFedapayTransactionId(body)).toBe(expected);
     });
   });
 

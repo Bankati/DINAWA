@@ -121,6 +121,15 @@ enum PaymentSource {
   TENANT_DECLARATION
 }
 
+// Agrégateur qui a encaissé un paiement en ligne (source PAYDUNYA_API, nom
+// historique = « payé en ligne »). FEDAPAY ajouté le 2026-11-29 : compte
+// PayDunya bloqué, FedaPay en relais. Chaque paiement est revérifié auprès
+// de SON agrégateur, quel que soit celui choisi pour les nouveaux paiements.
+enum PaymentProvider {
+  PAYDUNYA
+  FEDAPAY
+}
+
 enum PaymentMethod {
   TMONEY
   FLOOZ
@@ -731,6 +740,8 @@ model Payment {
   paidAmount          Int
   paidAt              DateTime?            @db.Timestamptz(6)
   transactionId       String?              @unique
+  // Agrégateur du paiement en ligne (sans objet pour les autres sources).
+  provider            PaymentProvider      @default(PAYDUNYA)
   // URL de paiement telle que renvoyée par PayDunya (jamais reconstruite —
   // l'hôte diffère entre sandbox et prod). Rejouée à l'identique si le
   // locataire relance un paiement encore PENDING (voir initiate()).

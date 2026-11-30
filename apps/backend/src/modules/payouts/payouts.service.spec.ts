@@ -2,6 +2,7 @@ import { ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PayoutsService } from './payouts.service';
 import { PaydunyaError } from '../payments/paydunya.service';
+import { FedapayError } from '../payments/fedapay.service';
 import { PAYOUT_MAX_ATTEMPTS } from '../../common/constants';
 
 describe('PayoutsService', () => {
@@ -27,6 +28,12 @@ describe('PayoutsService', () => {
   };
   let notify: { notifyUser: jest.Mock };
   let config: { getOrThrow: jest.Mock };
+  let fedapay: {
+    isPayoutEnabled: jest.Mock;
+    createPayout: jest.Mock;
+    startPayout: jest.Mock;
+    getPayoutStatus: jest.Mock;
+  };
 
   function makePayout(overrides: Record<string, unknown> = {}): Record<string, unknown> {
     return {
@@ -102,11 +109,21 @@ describe('PayoutsService', () => {
     notify = { notifyUser: jest.fn().mockResolvedValue(undefined) };
     config = { getOrThrow: jest.fn().mockReturnValue('https://api.example.com/api') };
 
+    fedapay = {
+      isPayoutEnabled: jest.fn().mockReturnValue(false),
+      createPayout: jest.fn().mockResolvedValue({ token: '5501' }),
+      startPayout: jest.fn().mockResolvedValue(undefined),
+      getPayoutStatus: jest
+        .fn()
+        .mockResolvedValue({ status: 'created', fees: null, transactionId: null }),
+    };
+
     service = new PayoutsService(
       prisma as never,
       paydunya as never,
       notify as never,
       config as never,
+      fedapay as never,
     );
   });
 
@@ -381,6 +398,209 @@ describe('PayoutsService', () => {
       prisma.payout.findUnique.mockResolvedValue(null);
 
       await expect(service.retry('nope')).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
+  describe('loyers encaissés par FedaPay (2026-11-29)', () => {
+    it("n'envoie jamais par PayDunya un loyer encaissé par FedaPay (envoi auto FedaPay désactivé)", async () => {
+      prisma.payout.count.mockResolvedValue(1);
+
+      await service.process('payout-1');
+
+      expect(prisma.payout.count).toHaveBeenCalledWith({
+        where: { id: 'payout-1', payment: { provider: 'FEDAPAY' } },
+      });
+      expect(paydunya.createDisbursement).not.toHaveBeenCalled();
+      expect(paydunya.submitDisbursement).not.toHaveBeenCalled();
+      expect(fedapay.createPayout).not.toHaveBeenCalled();
+      expect(prisma.payout.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('laisse à la main un bénéficiaire Flooz, même avec l’envoi auto FedaPay actif', async () => {
+      fedapay.isPayoutEnabled.mockReturnValue(true);
+      // 1er comptage : loyer FedaPay ; 2e : bénéficiaire Mixx ? non.
+      prisma.payout.count.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+
+      await service.process('payout-1');
+
+      expect(prisma.payout.count).toHaveBeenLastCalledWith({
+        where: { id: 'payout-1', beneficiary: { payoutOperator: 'TMONEY' } },
+      });
+      expect(fedapay.createPayout).not.toHaveBeenCalled();
+      expect(prisma.payout.updateMany).not.toHaveBeenCalled();
+    });
+
+    describe('envoi automatique vers Mixx by Yas', () => {
+      beforeEach(() => {
+        fedapay.isPayoutEnabled.mockReturnValue(true);
+        prisma.payout.count.mockResolvedValue(1);
+        prisma.payout.findUnique.mockResolvedValue(makePayout({ disburseToken: null }));
+      });
+
+      it('crée le dépôt FedaPay, enregistre son id AVANT de le démarrer, puis le suit', async () => {
+        fedapay.getPayoutStatus
+          .mockResolvedValueOnce({ status: 'created', fees: null, transactionId: null })
+          .mockResolvedValueOnce({ status: 'success', fees: 100, transactionId: 'FP-REF-1' });
+
+        await service.process('payout-1');
+
+        expect(fedapay.createPayout).toHaveBeenCalledWith({
+          amount: 55_000,
+          firstName: 'Jean',
+          lastName: 'Dupont',
+          phone: '90330557',
+          payoutId: 'payout-1',
+        });
+        const persistOrder = prisma.payout.update.mock.invocationCallOrder[0];
+        const startOrder = fedapay.startPayout.mock.invocationCallOrder[0];
+        expect(persistOrder).toBeLessThan(startOrder);
+        expect(prisma.payout.update).toHaveBeenCalledWith({
+          where: { id: 'payout-1' },
+          data: { disburseToken: '5501', operator: 'TMONEY', phone: '90330557' },
+        });
+        expect(fedapay.startPayout).toHaveBeenCalledWith('5501');
+        expect(updateManyData('SUCCESS')).toMatchObject({ transactionId: 'FP-REF-1', providerFee: 100 });
+        expect(paydunya.createDisbursement).not.toHaveBeenCalled();
+      });
+
+      it('ne redémarre jamais un dépôt déjà parti : suit son statut', async () => {
+        prisma.payout.findUnique.mockResolvedValue(makePayout({ disburseToken: '5501' }));
+        fedapay.getPayoutStatus.mockResolvedValue({ status: 'pending', fees: null, transactionId: null });
+
+        await service.process('payout-1');
+
+        expect(fedapay.startPayout).not.toHaveBeenCalled();
+        expect(fedapay.createPayout).not.toHaveBeenCalled();
+      });
+
+      it('après un refus au démarrage, revérifie : si le dépôt est en route, il est suivi, pas recréé', async () => {
+        fedapay.getPayoutStatus
+          .mockResolvedValueOnce({ status: 'created', fees: null, transactionId: null })
+          .mockResolvedValueOnce({ status: 'pending', fees: null, transactionId: null });
+        fedapay.startPayout.mockRejectedValue(new FedapayError('FedaPay : déjà démarré'));
+
+        await service.process('payout-1');
+
+        // Ni remise en file (jeton gardé), ni échec : reste SENDING.
+        expect(transitions()).toEqual(['SENDING']);
+      });
+
+      it('refus au démarrage et dépôt jamais parti : remis en file, jeton jeté', async () => {
+        fedapay.getPayoutStatus.mockResolvedValue({ status: 'created', fees: null, transactionId: null });
+        fedapay.startPayout.mockRejectedValue(new FedapayError('FedaPay : solde insuffisant'));
+
+        await service.process('payout-1');
+
+        expect(updateManyData('PENDING')).toMatchObject({
+          disburseToken: null,
+          lastError: 'FedaPay : solde insuffisant',
+        });
+      });
+
+      it('réponse ambiguë au démarrage (timeout) : ne rejoue pas, reste SENDING', async () => {
+        fedapay.getPayoutStatus.mockResolvedValue({ status: 'created', fees: null, transactionId: null });
+        fedapay.startPayout.mockRejectedValue(new Error('timeout'));
+
+        await service.process('payout-1');
+
+        expect(fedapay.startPayout).toHaveBeenCalledTimes(1);
+        expect(transitions()).toEqual(['SENDING']);
+      });
+
+      it('échec signalé par FedaPay : remis en file avec le nom de FedaPay', async () => {
+        fedapay.getPayoutStatus
+          .mockResolvedValueOnce({ status: 'created', fees: null, transactionId: null })
+          .mockResolvedValueOnce({ status: 'failed', fees: null, transactionId: null });
+
+        await service.process('payout-1');
+
+        expect(updateManyData('PENDING')).toMatchObject({
+          lastError: 'FedaPay a signalé un échec du transfert',
+        });
+      });
+    });
+
+    describe('markSentManually', () => {
+      const fedapayPayout = (overrides: Record<string, unknown> = {}): Record<string, unknown> =>
+        makePayout({
+          status: 'PENDING',
+          payment: {
+            provider: 'FEDAPAY',
+            lease: { property: { address: null, neighborhood: 'Bè', city: 'Lomé' } },
+          },
+          beneficiary: {
+            id: 'owner-1',
+            firstName: 'Jean',
+            lastName: 'Dupont',
+            role: 'OWNER',
+            phone: '90330557',
+            payoutOperator: 'FLOOZ',
+          },
+          ...overrides,
+        });
+
+      beforeEach(() => {
+        // Loyer FedaPay, envoi automatique désactivé : reversement à la main.
+        prisma.payout.count.mockResolvedValue(1);
+      });
+
+      it('refuse un reversement en attente d’envoi automatique Mixx (jamais deux envois)', async () => {
+        fedapay.isPayoutEnabled.mockReturnValue(true);
+        prisma.payout.findUnique.mockResolvedValue(fedapayPayout());
+        await expect(service.markSentManually('payout-1', 'REF-1')).rejects.toBeInstanceOf(
+          ConflictException,
+        );
+        expect(prisma.payout.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('marque le reversement envoyé avec la référence, et prévient le bénéficiaire', async () => {
+        prisma.payout.findUnique.mockResolvedValue(fedapayPayout());
+
+        await service.markSentManually('payout-1', 'PI-SPI-0042');
+
+        expect(prisma.payout.updateMany).toHaveBeenCalledWith({
+          where: { id: 'payout-1', status: { in: ['PENDING', 'FAILED'] } },
+          data: updateManyData('SUCCESS'),
+        });
+        expect(updateManyData('SUCCESS')).toMatchObject({
+          status: 'SUCCESS',
+          transactionId: 'manuel:PI-SPI-0042',
+          operator: 'FLOOZ',
+          phone: '90330557',
+        });
+        expect(notify.notifyUser).toHaveBeenCalledWith(
+          expect.objectContaining({ userId: 'owner-1', event: 'payout-sent' }),
+        );
+      });
+
+      it('refuse un reversement PayDunya (envoi automatique, jamais en double)', async () => {
+        prisma.payout.findUnique.mockResolvedValue(
+          makePayout({
+            status: 'PENDING',
+            payment: { provider: 'PAYDUNYA', lease: { property: {} } },
+          }),
+        );
+        await expect(service.markSentManually('payout-1', 'REF-1')).rejects.toBeInstanceOf(
+          ConflictException,
+        );
+        expect(prisma.payout.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('refuse un reversement déjà envoyé', async () => {
+        prisma.payout.findUnique.mockResolvedValue(fedapayPayout({ status: 'SUCCESS' }));
+        prisma.payout.updateMany.mockResolvedValue({ count: 0 });
+        await expect(service.markSentManually('payout-1', 'REF-1')).rejects.toBeInstanceOf(
+          ConflictException,
+        );
+        expect(notify.notifyUser).not.toHaveBeenCalled();
+      });
+
+      it('404 sur un reversement inconnu', async () => {
+        prisma.payout.findUnique.mockResolvedValue(null);
+        await expect(service.markSentManually('nope', 'REF-1')).rejects.toBeInstanceOf(
+          NotFoundException,
+        );
+      });
     });
   });
 

@@ -95,6 +95,10 @@ bac à sable PayDunya, aucun vrai argent ; `live` = production réelle).
 | `PAYDUNYA_LIVE_PUBLIC_KEY`  | ➖          | Clé publique du mode Live                                                                                                                                                                   |
 | `PAYDUNYA_LIVE_PRIVATE_KEY` | ➖          | Clé privée du mode Live                                                                                                                                                                     |
 | `PAYDUNYA_LIVE_TOKEN`       | ➖          | Token d'API du mode Live                                                                                                                                                                    |
+| `PAYMENT_PROVIDER`          | ➖          | Agrégateur des nouveaux paiements de loyer : `paydunya` (défaut) ou `fedapay`. Les paiements déjà créés restent vérifiés auprès de leur agrégateur. |
+| `FEDAPAY_ENVIRONMENT`       | ➖          | `sandbox` (défaut) ou `live` |
+| `FEDAPAY_SECRET_KEY`        | ➖          | Clé secrète FedaPay du mode choisi (`sk_sandbox_…` / `sk_live_…`). Sans elle, FedaPay est désactivé. |
+| `FEDAPAY_AUTO_PAYOUTS`      | ➖          | `true` = reversement automatique vers Mixx by Yas des loyers encaissés par FedaPay (argent réel). Défaut `false` : tout se reverse à la main depuis Admin → Reversements. Flooz reste toujours à la main. |
 | `API_BASE_URL`              | ➖          | URL publique de ce backend avec /api (ex. https://warah-api.up.railway.app/api) — sert à construire les callback_url PayDunya (paiement et reversement). Défaut : http://localhost:3001/api |
 
 ### Reversement des loyers et frais de service

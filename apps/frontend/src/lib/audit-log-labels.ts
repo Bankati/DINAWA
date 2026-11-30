@@ -206,6 +206,10 @@ export const ACTION_LABELS: Record<string, ActionLabel> = {
     verb: "a confirmé un paiement (PayDunya)",
     tone: "system",
   },
+  "POST /api/payments/webhooks/fedapay": {
+    verb: "a confirmé un paiement (FedaPay)",
+    tone: "system",
+  },
   "POST /api/payments/manual": {
     verb: "a enregistré un paiement manuel",
     tone: "success",
@@ -233,6 +237,14 @@ export const ACTION_LABELS: Record<string, ActionLabel> = {
   "POST /api/admin/payouts/:id/retry": {
     verb: "a relancé un reversement en échec",
     tone: "warning",
+  },
+  "POST /api/admin/payouts/:id/mark-sent": {
+    verb: "a marqué un reversement comme envoyé à la main",
+    tone: "success",
+    detail: (e) => {
+      const r = meta(e, "reference");
+      return r ? `Référence : ${r}` : null;
+    },
   },
   "PATCH /api/profile": { verb: "a modifié son profil", tone: "routine" },
   "PATCH /api/profile/notification-consent": {
