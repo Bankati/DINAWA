@@ -61,6 +61,8 @@ export interface ArtisanContact {
   canEditDetails: boolean;
   addedAt: string;
   invitationPendingUntil: string | null;
+  // Date à laquelle l'artisan a placé son atelier sur la carte (null : pas encore).
+  locationUpdatedAt: string | null;
 }
 
 export interface ArtisanInput {
@@ -89,6 +91,45 @@ export interface PublicArtisan {
   verified: boolean;
   ratingAverage: number;
   ratingCount: number;
+  // Atelier sur la carte : exact pour un compte connecté, arrondi à environ
+  // 1 km (approximate) pour un visiteur. null : pas encore placé.
+  location: MapLocation | null;
+  // Distance depuis la position du visiteur (km), si elle a été envoyée.
+  distanceKm: number | null;
+}
+
+export interface MapLocation {
+  latitude: number;
+  longitude: number;
+  approximate: boolean;
+}
+
+export interface ArtisanMapMarker extends MapLocation {
+  id: string;
+  displayName: string;
+  trades: ArtisanTrade[];
+  verified: boolean;
+  ratingAverage: number;
+  ratingCount: number;
+}
+
+export interface ArtisanMap {
+  markers: ArtisanMapMarker[];
+  withoutLocation: number;
+}
+
+export interface GeoPoint {
+  latitude: number;
+  longitude: number;
+}
+
+export interface ArtisanLocationPage {
+  displayName: string;
+  trades: ArtisanTrade[];
+  zones: string[];
+  location: { latitude: number; longitude: number; updatedAt: string } | null;
+  expiresAt: string;
+  notice: string;
 }
 
 export interface PublicArtisanDetail extends PublicArtisan {
@@ -111,6 +152,7 @@ export interface ArtisanConsent {
   invitedBy: string;
   expiresAt: string;
   notice: { version: string; text: string };
+  locationNotice: string;
 }
 
 export interface AdminArtisan extends PublicArtisan {
@@ -130,12 +172,16 @@ export interface ArtisanFilters {
   zone?: string;
   search?: string;
   status?: ArtisanDirectoryStatus | "";
+  // Position du visiteur : tri du plus proche au plus loin.
+  near?: GeoPoint | null;
 }
 
-function qs(filters: Record<string, string | number | undefined | null>): string {
+// Seuls les textes et nombres partent dans l'URL (la position `near` est
+// envoyée à part, en lat/lng, et seulement à l'annuaire).
+function qs(filters: Record<string, unknown>): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(filters)) {
-    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
+    if ((typeof value === "string" && value !== "") || typeof value === "number") params.set(key, String(value));
   }
   const s = params.toString();
   return s ? `?${s}` : "";
@@ -149,6 +195,9 @@ export const updateArtisan = (id: string, input: ArtisanInput) =>
   api.patch<ArtisanContact>(`/artisans/${id}`, input);
 export const removeArtisan = (id: string) => api.delete<void>(`/artisans/${id}`);
 export const inviteArtisan = (id: string) => api.post<ArtisanInvitation>(`/artisans/${id}/invitation`);
+// Lien à envoyer à un artisan de l'annuaire pour qu'il place son atelier sur la carte.
+export const createArtisanLocationLink = (id: string) =>
+  api.post<ArtisanInvitation>(`/artisans/${id}/position-link`);
 
 // ── Annuaire public (sans connexion) ──
 // fetch direct : pas de jeton, pas de redirection vers la connexion.
@@ -164,20 +213,52 @@ async function publicRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+function directoryQuery(f: ArtisanFilters): string {
+  return qs({
+    page: f.page,
+    limit: f.limit,
+    trade: f.trade,
+    zone: f.zone,
+    search: f.search,
+    lat: f.near?.latitude,
+    lng: f.near?.longitude,
+  });
+}
+
 export const getPublicArtisans = (f: ArtisanFilters = {}) =>
-  publicRequest<Paginated<PublicArtisan>>(`/public/artisans${qs({ page: f.page, limit: f.limit, trade: f.trade, zone: f.zone, search: f.search })}`);
+  publicRequest<Paginated<PublicArtisan>>(`/public/artisans${directoryQuery(f)}`);
+export const getPublicArtisanMap = (trade: ArtisanTrade | "" = "") =>
+  publicRequest<ArtisanMap>(`/public/artisans/carte${qs({ trade })}`);
 export const getPublicArtisan = (id: string) => publicRequest<PublicArtisanDetail>(`/public/artisans/${id}`);
 // Même annuaire, avec les numéros : propriétaire, gestionnaire ou admin connecté.
 export const getDirectoryArtisans = (f: ArtisanFilters = {}) =>
-  api.get<Paginated<PublicArtisan>>(`/artisans/annuaire${qs({ page: f.page, limit: f.limit, trade: f.trade, zone: f.zone, search: f.search })}`);
+  api.get<Paginated<PublicArtisan>>(`/artisans/annuaire${directoryQuery(f)}`);
+export const getDirectoryArtisanMap = (trade: ArtisanTrade | "" = "") =>
+  api.get<ArtisanMap>(`/artisans/annuaire/carte${qs({ trade })}`);
 export const getDirectoryArtisan = (id: string) => api.get<PublicArtisanDetail>(`/artisans/annuaire/${id}`);
 export const getArtisanConsent = (token: string) =>
   publicRequest<ArtisanConsent>(`/public/artisan-consent/${encodeURIComponent(token)}`);
-export const answerArtisanConsent = (token: string, decision: "ACCEPT" | "REFUSE", noticeVersion: string) =>
+export const answerArtisanConsent = (
+  token: string,
+  decision: "ACCEPT" | "REFUSE",
+  noticeVersion: string,
+  location?: GeoPoint,
+) =>
   publicRequest<{ directoryStatus: ArtisanDirectoryStatus }>(`/public/artisan-consent/${encodeURIComponent(token)}`, {
     method: "POST",
-    body: JSON.stringify({ decision, noticeVersion }),
+    body: JSON.stringify({ decision, noticeVersion, ...(location ? { location } : {}) }),
   });
+
+// Lien de position ouvert par l'artisan.
+export const getArtisanLocation = (token: string) =>
+  publicRequest<ArtisanLocationPage>(`/public/artisan-location/${encodeURIComponent(token)}`);
+export const setArtisanLocation = (token: string, point: GeoPoint) =>
+  publicRequest<ArtisanLocationPage>(`/public/artisan-location/${encodeURIComponent(token)}`, {
+    method: "POST",
+    body: JSON.stringify(point),
+  });
+export const clearArtisanLocation = (token: string) =>
+  publicRequest<{ cleared: true }>(`/public/artisan-location/${encodeURIComponent(token)}`, { method: "DELETE" });
 
 // ── Admin ──
 export const getAdminArtisans = (f: ArtisanFilters = {}) =>
@@ -281,4 +362,34 @@ export function formatPhone(phone: string): string {
 export function whatsappLink(phone: string, text?: string): string {
   const number = phone.length === 8 ? `228${phone}` : phone.replace(/\D/g, "");
   return `https://wa.me/${number}${text ? `?text=${encodeURIComponent(text)}` : ""}`;
+}
+
+// « 850 m », « 1,2 km » ; « ≈ » quand la position de l'artisan est arrondie.
+export function formatDistance(km: number, approximate = false): string {
+  const text = km < 1 ? `${Math.max(100, Math.round((km * 1000) / 100) * 100)} m` : `${km.toLocaleString("fr-FR", { maximumFractionDigits: 1 })} km`;
+  return approximate ? `≈ ${text}` : text;
+}
+
+// Position du téléphone (GPS), avec un message clair en cas de refus.
+export function readDevicePosition(): Promise<GeoPoint & { accuracy: number }> {
+  return new Promise((resolve, reject) => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      reject(new Error("Ce téléphone ou ce navigateur ne donne pas sa position."));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) =>
+        resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude, accuracy: pos.coords.accuracy }),
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          reject(new Error("Position refusée : autorisez la localisation pour ce site dans les réglages du navigateur."));
+        } else if (err.code === err.TIMEOUT) {
+          reject(new Error("La position met trop de temps à arriver : activez le GPS et réessayez, de préférence dehors."));
+        } else {
+          reject(new Error("Position introuvable : activez le GPS (localisation) du téléphone et réessayez."));
+        }
+      },
+      { enableHighAccuracy: true, timeout: 20_000, maximumAge: 60_000 },
+    );
+  });
 }

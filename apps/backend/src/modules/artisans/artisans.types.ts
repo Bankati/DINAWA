@@ -18,6 +18,9 @@ export interface ArtisanContactView {
   canEditDetails: boolean;
   addedAt: Date;
   invitationPendingUntil: Date | null;
+  // Date à laquelle l'artisan a placé son atelier sur la carte (null : pas
+  // encore placé). Les coordonnées restent dans l'annuaire.
+  locationUpdatedAt: Date | null;
 }
 
 export interface PaginatedArtisanContacts {
@@ -38,6 +41,33 @@ export interface PublicArtisanSummary {
   verified: boolean;
   ratingAverage: number;
   ratingCount: number;
+  // Atelier sur la carte : exact pour un compte connecté, arrondi à environ
+  // 1 km (approximate = true) pour un visiteur. null : pas encore placé.
+  location: ArtisanMapLocation | null;
+  // Distance depuis la position envoyée par le visiteur (km, à 100 m près),
+  // calculée depuis la position montrée. null sans position de part ou d'autre.
+  distanceKm: number | null;
+}
+
+export interface ArtisanMapLocation {
+  latitude: number;
+  longitude: number;
+  approximate: boolean;
+}
+
+export interface ArtisanMapMarker extends ArtisanMapLocation {
+  id: string;
+  displayName: string;
+  trades: ArtisanTrade[];
+  verified: boolean;
+  ratingAverage: number;
+  ratingCount: number;
+}
+
+export interface ArtisanMapView {
+  markers: ArtisanMapMarker[];
+  // Fiches publiques sans position (pas encore placées sur la carte).
+  withoutLocation: number;
 }
 
 export interface PaginatedPublicArtisans {
@@ -80,6 +110,18 @@ export interface ArtisanConsentView {
   invitedBy: string;
   expiresAt: Date;
   notice: { version: string; text: string };
+  // Texte montré à côté de la case « placer mon atelier sur la carte ».
+  locationNotice: string;
+}
+
+// Page ouverte par l'artisan avec son lien de position.
+export interface ArtisanLocationPageView {
+  displayName: string;
+  trades: ArtisanTrade[];
+  zones: string[];
+  location: { latitude: number; longitude: number; updatedAt: Date } | null;
+  expiresAt: Date;
+  notice: string;
 }
 
 export interface AdminArtisanView extends PublicArtisanSummary {

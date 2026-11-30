@@ -19,6 +19,9 @@ function artisan(overrides: Record<string, unknown> = {}) {
     ratingAverage: 0,
     ratingCount: 0,
     createdById: 'owner-1',
+    latitude: null,
+    longitude: null,
+    locationUpdatedAt: null,
     invitations: [],
     ...overrides,
   };
@@ -226,6 +229,102 @@ describe('ArtisansService', () => {
         service.decideConsent(tokenFor('inv-1'), { decision: 'ACCEPT', noticeVersion: 'ancienne' }),
       ).rejects.toThrow(ConflictException);
     });
+
+    it('enregistre la position de l’atelier envoyée avec l’accord', async () => {
+      prisma.artisanInvitation.findUnique.mockResolvedValueOnce(invitation());
+      prisma.artisanInvitation.updateMany.mockResolvedValueOnce({ count: 1 });
+      prisma.artisan.findUniqueOrThrow.mockResolvedValueOnce({ directoryStatus: 'PRIVATE', phone: '90123456' });
+
+      await service.decideConsent(tokenFor('inv-1'), {
+        decision: 'ACCEPT',
+        noticeVersion: ARTISAN_DIRECTORY_NOTICE_VERSION,
+        location: { latitude: 6.1319, longitude: 1.2228 },
+      });
+
+      const [args] = prisma.artisan.update.mock.calls[0] as [{ data: Record<string, unknown> }];
+      expect(args.data).toMatchObject({ directoryStatus: 'PUBLIC', latitude: 6.1319, longitude: 1.2228 });
+      expect(args.data['locationUpdatedAt']).toBeInstanceOf(Date);
+    });
+
+    it('ignore la position quand l’artisan refuse l’annuaire', async () => {
+      prisma.artisanInvitation.findUnique.mockResolvedValueOnce(invitation());
+      prisma.artisanInvitation.updateMany.mockResolvedValueOnce({ count: 1 });
+      prisma.artisan.findUniqueOrThrow.mockResolvedValueOnce({ directoryStatus: 'PRIVATE', phone: '90123456' });
+
+      await service.decideConsent(tokenFor('inv-1'), {
+        decision: 'REFUSE',
+        noticeVersion: ARTISAN_DIRECTORY_NOTICE_VERSION,
+        location: { latitude: 6.1319, longitude: 1.2228 },
+      });
+
+      const [args] = prisma.artisan.update.mock.calls[0] as [{ data: Record<string, unknown> }];
+      expect(args.data['latitude']).toBeUndefined();
+      expect(args.data['directoryStatus']).toBe('REFUSED');
+    });
+  });
+
+  describe('position de l’atelier', () => {
+    const locationToken = (id = 'art-1', ttlMs = 60_000): string =>
+      signToken({ purpose: 'artisan-location', data: { a: id }, expiresAt: new Date(Date.now() + ttlMs) }, SECRET);
+
+    it('le lien n’est donné que pour un artisan déjà dans l’annuaire', async () => {
+      prisma.artisanContact.findUnique.mockResolvedValueOnce(contactRow({ directoryStatus: 'PRIVATE' }));
+      await expect(service.createLocationLink(owner, 'art-1')).rejects.toThrow(ConflictException);
+    });
+
+    it('crée un lien de position et le message WhatsApp', async () => {
+      prisma.artisanContact.findUnique.mockResolvedValueOnce(contactRow({ directoryStatus: 'PUBLIC' }));
+      const link = await service.createLocationLink(owner, 'art-1');
+      expect(link.url).toMatch(/^https:\/\/www\.warahcontact\.com\/artisans\/position\//);
+      expect(link.whatsappUrl).toContain('wa.me/22890123456');
+      expect(link.message).toContain('atelier');
+    });
+
+    it('un jeton d’accord ne sert pas de lien de position', async () => {
+      const consent = signToken(
+        { purpose: 'artisan-consent', data: { a: 'art-1' }, expiresAt: new Date(Date.now() + 60_000) },
+        SECRET,
+      );
+      await expect(service.getLocationPage(consent)).rejects.toThrow(BadRequestException);
+      await expect(service.setLocation(consent, { latitude: 6.13, longitude: 1.22 })).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('refuse la carte à une fiche qui n’est plus dans l’annuaire', async () => {
+      prisma.artisan.findUnique.mockResolvedValueOnce(artisan({ directoryStatus: 'SUSPENDED' }));
+      await expect(service.setLocation(locationToken(), { latitude: 6.13, longitude: 1.22 })).rejects.toThrow(
+        GoneException,
+      );
+      expect(prisma.artisan.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('enregistre la position, seulement si la fiche est encore publique', async () => {
+      const publicArtisan = artisan({ directoryStatus: 'PUBLIC' });
+      prisma.artisan.findUnique
+        .mockResolvedValueOnce(publicArtisan)
+        .mockResolvedValueOnce({ ...publicArtisan, latitude: 6.13, longitude: 1.22, locationUpdatedAt: new Date() });
+      prisma.artisan.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      const view = await service.setLocation(locationToken(), { latitude: 6.13, longitude: 1.22 });
+
+      const [args] = prisma.artisan.updateMany.mock.calls[0] as [{ where: unknown; data: Record<string, unknown> }];
+      expect(args.where).toEqual({ id: 'art-1', directoryStatus: 'PUBLIC' });
+      expect(args.data).toMatchObject({ latitude: 6.13, longitude: 1.22 });
+      expect(view.location).toMatchObject({ latitude: 6.13, longitude: 1.22 });
+    });
+
+    it('le retrait efface la position, même si la fiche n’est plus publique', async () => {
+      await expect(service.clearLocation(locationToken())).resolves.toEqual({ cleared: true });
+      expect(prisma.artisan.updateMany).toHaveBeenCalledWith({
+        where: { id: 'art-1' },
+        data: { latitude: null, longitude: null, locationUpdatedAt: null },
+      });
+    });
+
+    it('refuse un lien de position expiré', async () => {
+      await expect(service.getLocationPage(locationToken('art-1', -1000))).rejects.toThrow(BadRequestException);
+    });
   });
 
   describe('annuaire public', () => {
@@ -251,6 +350,71 @@ describe('ArtisansService', () => {
 
       const connecte = await service.findAllPublic({ page: 1, limit: 20 }, true);
       expect(connecte.data[0]?.phone).toBe('90123456');
+    });
+
+    it('trie du plus proche au plus loin, fiches sans position à la fin', async () => {
+      prisma.artisan.findMany.mockResolvedValueOnce([
+        artisan({ id: 'sans-position', directoryStatus: 'PUBLIC' }),
+        artisan({ id: 'loin', directoryStatus: 'PUBLIC', latitude: 6.2, longitude: 1.2 }),
+        artisan({ id: 'proche', directoryStatus: 'PUBLIC', latitude: 6.1301, longitude: 1.2201 }),
+      ]);
+      prisma.artisan.count.mockResolvedValueOnce(3);
+
+      const result = await service.findAllPublic({ page: 1, limit: 20, lat: 6.13, lng: 1.22 }, true);
+
+      expect(result.data.map((a) => a.id)).toEqual(['proche', 'loin', 'sans-position']);
+      expect(result.data[0]?.distanceKm).toBe(0);
+      expect(result.data[2]?.distanceKm).toBeNull();
+      expect(result.total).toBe(3);
+    });
+
+    it('un visiteur ne voit qu’une position arrondie (environ 1 km)', async () => {
+      prisma.artisan.findMany.mockResolvedValueOnce([
+        artisan({ directoryStatus: 'PUBLIC', latitude: 6.131947, longitude: 1.222864 }),
+      ]);
+      prisma.artisan.count.mockResolvedValueOnce(1);
+
+      const publique = await service.findAllPublic({ page: 1, limit: 20 });
+      expect(publique.data[0]?.location).toEqual({ latitude: 6.13, longitude: 1.22, approximate: true });
+      expect(JSON.stringify(publique)).not.toContain('6.131947');
+    });
+
+    it('la distance d’un visiteur part de la position arrondie', async () => {
+      prisma.artisan.findMany.mockResolvedValueOnce([
+        artisan({ directoryStatus: 'PUBLIC', latitude: 6.131947, longitude: 1.222864 }),
+      ]);
+      prisma.artisan.count.mockResolvedValueOnce(1);
+
+      const result = await service.findAllPublic({ page: 1, limit: 20, lat: 6.13, lng: 1.22 });
+      expect(result.data[0]?.distanceKm).toBe(0);
+    });
+
+    it('refuse une position incomplète (lat sans lng)', async () => {
+      await expect(service.findAllPublic({ page: 1, limit: 20, lat: 6.13 })).rejects.toThrow(BadRequestException);
+    });
+
+    it('carte : points exacts pour un compte connecté, arrondis sinon', async () => {
+      const row = {
+        id: 'art-1',
+        displayName: 'Kossi Plomberie',
+        trades: ['PLUMBER'],
+        verifiedAt: null,
+        ratingAverage: 4,
+        ratingCount: 2,
+        latitude: 6.131947,
+        longitude: 1.222864,
+      };
+      prisma.artisan.findMany.mockResolvedValue([row]);
+      prisma.artisan.count.mockResolvedValue(3);
+
+      const publique = await service.findMap({});
+      expect(publique.markers[0]).toMatchObject({ latitude: 6.13, longitude: 1.22, approximate: true });
+      expect(publique.withoutLocation).toBe(3);
+
+      const connecte = await service.findMap({ trade: 'PLUMBER' }, true);
+      expect(connecte.markers[0]).toMatchObject({ latitude: 6.131947, longitude: 1.222864, approximate: false });
+      const [args] = prisma.artisan.findMany.mock.calls[1] as [{ where: Record<string, unknown> }];
+      expect(args.where).toMatchObject({ directoryStatus: 'PUBLIC', trades: { has: 'PLUMBER' } });
     });
 
     it('la fiche publique ne contient pas le numéro', async () => {

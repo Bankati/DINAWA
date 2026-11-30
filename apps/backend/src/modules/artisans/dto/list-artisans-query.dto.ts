@@ -1,7 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { ArtisanDirectoryStatus, ArtisanTrade } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
-import { IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { PUBLIC_ARTISANS_MAX_PAGE_SIZE } from '../../../common/constants';
 
 const trim = ({ value }: { value: unknown }): unknown =>
@@ -55,6 +55,32 @@ export class ListPublicArtisansQueryDto extends PageQuery {
   @Min(1)
   @Max(PUBLIC_ARTISANS_MAX_PAGE_SIZE)
   limit?: number = PUBLIC_ARTISANS_MAX_PAGE_SIZE;
+
+  // Position du visiteur (téléphone) : avec lat ET lng, les artisans sont
+  // triés du plus proche au plus loin. Jamais enregistrée.
+  @ApiPropertyOptional({ description: 'Latitude du visiteur (tri par distance)' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  lat?: number;
+
+  @ApiPropertyOptional({ description: 'Longitude du visiteur (tri par distance)' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  lng?: number;
+}
+
+// Carte de l'annuaire : tous les artisans placés, filtrés par métier.
+export class ArtisanMapQueryDto {
+  @ApiPropertyOptional({ enum: ArtisanTrade })
+  @IsOptional()
+  @IsEnum(ArtisanTrade)
+  trade?: ArtisanTrade;
 }
 
 // Console d'administration.

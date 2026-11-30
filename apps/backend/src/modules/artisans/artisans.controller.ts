@@ -7,10 +7,15 @@ import { AuthenticatedUser } from '../../common/types/authenticated-user.type';
 import { ArtisansService } from './artisans.service';
 import { CreateArtisanDto } from './dto/create-artisan.dto';
 import { UpdateArtisanDto } from './dto/update-artisan.dto';
-import { ListArtisansQueryDto, ListPublicArtisansQueryDto } from './dto/list-artisans-query.dto';
+import {
+  ArtisanMapQueryDto,
+  ListArtisansQueryDto,
+  ListPublicArtisansQueryDto,
+} from './dto/list-artisans-query.dto';
 import {
   ArtisanContactView,
   ArtisanInvitationView,
+  ArtisanMapView,
   PaginatedArtisanContacts,
   PaginatedPublicArtisans,
   PublicArtisanDetail,
@@ -40,6 +45,14 @@ export class ArtisansController {
   @ApiOperation({ summary: 'Annuaire des artisans avec leur numéro (connecté)' })
   directory(@Query() query: ListPublicArtisansQueryDto): Promise<PaginatedPublicArtisans> {
     return this.artisans.findAllPublic(query, true);
+  }
+
+  // Avant 'annuaire/:id' : sinon « carte » serait pris pour un id.
+  @Get('annuaire/carte')
+  @Roles(UserRole.OWNER, UserRole.MANAGER, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Carte des ateliers (positions exactes, connecté)' })
+  directoryMap(@Query() query: ArtisanMapQueryDto): Promise<ArtisanMapView> {
+    return this.artisans.findMap(query, true);
   }
 
   @Get('annuaire/:id')
@@ -80,5 +93,12 @@ export class ArtisansController {
   @ApiOperation({ summary: 'Lien d’accord pour l’annuaire public, à envoyer à l’artisan' })
   invite(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<ArtisanInvitationView> {
     return this.artisans.createInvitation(user, id);
+  }
+
+  @Post(':id/position-link')
+  @HttpCode(201)
+  @ApiOperation({ summary: 'Lien à envoyer à l’artisan pour placer son atelier sur la carte' })
+  locationLink(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string): Promise<ArtisanInvitationView> {
+    return this.artisans.createLocationLink(user, id);
   }
 }
