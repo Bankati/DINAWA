@@ -1,9 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { useQuery } from '@tanstack/react-query';
-import { Lock, MapPin, MessageCircle, Phone, Search, Wrench } from 'lucide-react';
+import { LayoutGrid, LocateFixed, Lock, Map as MapIcon, MapPin, MessageCircle, Navigation, Phone, Search, Wrench, X } from 'lucide-react';
 import { useAuth } from '@/lib/auth-context';
 import PublicNavbar from '@/components/public-navbar';
 import PublicFooter from '@/components/public-footer';
@@ -13,9 +14,16 @@ import {
 } from '@/components/ds';
 import { Stars, TradeChips, TradeSelect, VerifiedMark, formatDay } from '@/components/artisans/artisan-ui';
 import {
-  TRADE_LABELS, type ArtisanTrade,
-  formatPhone, getDirectoryArtisan, getDirectoryArtisans, getPublicArtisan, getPublicArtisans, whatsappLink,
+  TRADE_LABELS, type ArtisanTrade, type GeoPoint,
+  formatDistance, formatPhone, getDirectoryArtisan, getDirectoryArtisanMap, getDirectoryArtisans,
+  getPublicArtisan, getPublicArtisanMap, getPublicArtisans, readDevicePosition, whatsappLink,
 } from '@/lib/artisans';
+
+// Leaflet a besoin du navigateur : la carte n'est jamais rendue côté serveur.
+const ArtisansMap = dynamic(() => import('@/components/artisans/artisans-map').then((m) => m.ArtisansMap), {
+  ssr: false,
+  loading: () => <Skeleton className="h-[460px]" />,
+});
 
 const LIMIT = 20;
 const CONTACT_TEXT = "Bonjour, j'ai trouvé votre numéro dans l'annuaire des artisans WARAH.";
@@ -33,15 +41,50 @@ export default function PublicArtisansPage() {
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [view, setView] = useState<'list' | 'map'>('list');
+  // Position du téléphone : envoyée pour trier, jamais enregistrée.
+  const [near, setNear] = useState<GeoPoint | null>(null);
+  const [locating, setLocating] = useState(false);
+  const [locateError, setLocateError] = useState<string | null>(null);
 
   const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['public-artisans', connected, trade, zone, search, page],
+    queryKey: ['public-artisans', connected, trade, zone, search, page, near?.latitude, near?.longitude],
     queryFn: () => {
-      const filters = { trade, zone: zone || undefined, search: search || undefined, page, limit: LIMIT };
+      const filters = { trade, zone: zone || undefined, search: search || undefined, page, limit: LIMIT, near };
       return connected ? getDirectoryArtisans(filters) : getPublicArtisans(filters);
     },
     enabled: !authLoading,
   });
+  const { data: map, isLoading: mapLoading } = useQuery({
+    queryKey: ['public-artisans-map', connected, trade],
+    queryFn: () => (connected ? getDirectoryArtisanMap(trade) : getPublicArtisanMap(trade)),
+    enabled: !authLoading && view === 'map',
+  });
+  const pins = useMemo(
+    () =>
+      (map?.markers ?? []).map((m) => ({
+        id: m.id,
+        latitude: m.latitude,
+        longitude: m.longitude,
+        approximate: m.approximate,
+        label: `${m.displayName} · ${m.trades.map((t) => TRADE_LABELS[t]).join(', ')}`,
+      })),
+    [map],
+  );
+
+  async function locateMe() {
+    setLocating(true);
+    setLocateError(null);
+    try {
+      const { latitude, longitude } = await readDevicePosition();
+      setNear({ latitude, longitude });
+      setPage(1);
+    } catch (e) {
+      setLocateError(e instanceof Error ? e.message : 'Position introuvable');
+    } finally {
+      setLocating(false);
+    }
+  }
   const { data: detail } = useQuery({
     queryKey: ['public-artisan', connected, selectedId],
     queryFn: () => (connected ? getDirectoryArtisan(selectedId as string) : getPublicArtisan(selectedId as string)),
@@ -67,6 +110,28 @@ export default function PublicArtisansPage() {
           </p>
         )}
 
+        <div className="flex gap-2 mb-4 flex-wrap items-center">
+          {near ? (
+            <Button variant="secondary" onClick={() => { setNear(null); setPage(1); }}>
+              <X className="w-4 h-4" />Ne plus trier par distance
+            </Button>
+          ) : (
+            <Button onClick={locateMe} loading={locating}>
+              <LocateFixed className="w-4 h-4" />Autour de moi
+            </Button>
+          )}
+          <div className="inline-flex rounded-lg border border-ds-border p-1 gap-1" role="group" aria-label="Affichage">
+            <Button size="sm" variant={view === 'list' ? 'secondary' : 'ghost'} aria-pressed={view === 'list'} onClick={() => setView('list')}>
+              <LayoutGrid className="w-4 h-4" />Liste
+            </Button>
+            <Button size="sm" variant={view === 'map' ? 'secondary' : 'ghost'} aria-pressed={view === 'map'} onClick={() => setView('map')}>
+              <MapIcon className="w-4 h-4" />Carte
+            </Button>
+          </div>
+          {near && <span className="text-sm text-muted-foreground">Du plus proche au plus loin de vous.</span>}
+        </div>
+        {locateError && <p className="text-sm text-destructive mb-4" role="alert">{locateError}</p>}
+
         <div className="flex gap-3 mb-6 flex-wrap">
           <TradeSelect value={trade} onChange={(v) => { setTrade(v); setPage(1); }} />
           <Input className="h-11 max-w-[220px]" placeholder="Quartier (ex. Tokoin)" value={zone}
@@ -78,7 +143,18 @@ export default function PublicArtisansPage() {
           </div>
         </div>
 
-        {isLoading ? (
+        {view === 'map' ? (
+          <div className="flex flex-col gap-3">
+            {mapLoading ? <Skeleton className="h-[460px]" /> : (
+              <ArtisansMap pins={pins} me={near} onSelect={setSelectedId} className="h-[460px]" />
+            )}
+            <p className="text-xs text-muted-foreground">
+              Touchez un point pour voir l&apos;artisan.
+              {!connected && ' Sans connexion, la position est approximative (cercle d’environ 1 km).'}
+              {map && map.withoutLocation > 0 && ` ${map.withoutLocation} artisan${map.withoutLocation > 1 ? 's n’ont' : ' n’a'} pas encore placé son atelier : ${map.withoutLocation > 1 ? 'ils sont' : 'il est'} dans la liste.`}
+            </p>
+          </div>
+        ) : isLoading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             <Skeleton className="h-44" /><Skeleton className="h-44" /><Skeleton className="h-44" />
           </div>
@@ -106,6 +182,11 @@ export default function PublicArtisansPage() {
                     {a.zones.length > 0 && (
                       <div className="text-xs text-muted-foreground flex items-center gap-1"><MapPin className="w-3 h-3" />{a.zones.join(', ')}</div>
                     )}
+                    {a.distanceKm !== null && a.location && (
+                      <div className="text-sm font-semibold text-primary flex items-center gap-1">
+                        <Navigation className="w-3.5 h-3.5" />À {formatDistance(a.distanceKm, a.location.approximate)} de vous
+                      </div>
+                    )}
                     <div className="flex items-center gap-2 text-xs text-muted-foreground">
                       <Stars value={a.ratingAverage} />
                       {a.ratingCount > 0 ? `${a.ratingAverage.toFixed(1)} (${a.ratingCount} avis)` : 'Pas encore d’avis'}
@@ -123,6 +204,13 @@ export default function PublicArtisansPage() {
                       ) : (
                         <Button size="sm" variant="outline" asChild>
                           <Link href={LOGIN_URL}><Lock className="w-4 h-4" />Se connecter pour voir le numéro</Link>
+                        </Button>
+                      )}
+                      {a.location && !a.location.approximate && (
+                        <Button size="sm" variant="outline" asChild>
+                          <a href={`https://www.google.com/maps/dir/?api=1&destination=${a.location.latitude},${a.location.longitude}`} target="_blank" rel="noopener noreferrer">
+                            <Navigation className="w-4 h-4" />Itinéraire
+                          </a>
                         </Button>
                       )}
                       <Button size="sm" variant="ghost" onClick={() => setSelectedId(a.id)}>Voir les avis</Button>
@@ -151,6 +239,29 @@ export default function PublicArtisansPage() {
                 <DialogTitle className="flex items-center gap-2">{detail.displayName}{detail.verified && <VerifiedMark />}</DialogTitle>
                 <DialogDescription>{detail.trades.map((t) => TRADE_LABELS[t]).join(', ')}{detail.zones.length > 0 && ` · ${detail.zones.join(', ')}`}</DialogDescription>
               </DialogHeader>
+              <div className="flex flex-wrap gap-2">
+                {detail.phone ? (
+                  <>
+                    <Button size="sm" asChild>
+                      <a href={whatsappLink(detail.phone, CONTACT_TEXT)} target="_blank" rel="noopener noreferrer"><MessageCircle className="w-4 h-4" />WhatsApp</a>
+                    </Button>
+                    <Button size="sm" variant="outline" asChild>
+                      <a href={`tel:+228${detail.phone}`}><Phone className="w-4 h-4" />{formatPhone(detail.phone)}</a>
+                    </Button>
+                  </>
+                ) : (
+                  <Button size="sm" variant="outline" asChild>
+                    <Link href={LOGIN_URL}><Lock className="w-4 h-4" />Se connecter pour voir le numéro</Link>
+                  </Button>
+                )}
+                {detail.location && !detail.location.approximate && (
+                  <Button size="sm" variant="outline" asChild>
+                    <a href={`https://www.google.com/maps/dir/?api=1&destination=${detail.location.latitude},${detail.location.longitude}`} target="_blank" rel="noopener noreferrer">
+                      <Navigation className="w-4 h-4" />Itinéraire
+                    </a>
+                  </Button>
+                )}
+              </div>
               {detail.reviews.length === 0 ? (
                 <p className="text-sm text-muted-foreground">Pas encore d&apos;avis : ils sont laissés par les propriétaires après une intervention.</p>
               ) : (

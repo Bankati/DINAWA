@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus, Phone, MessageCircle, Pencil, Trash2, Send, Copy, Wrench, MapPin, Search, ExternalLink } from 'lucide-react';
+import { Plus, Phone, MessageCircle, Pencil, Trash2, Send, Copy, Wrench, MapPin, Search, ExternalLink, MapPinned } from 'lucide-react';
 import {
   PageHeader, Card, Badge, Button, Input, Textarea, Label, EmptyState, Skeleton,
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
@@ -12,7 +12,7 @@ import { toast } from '@/components/ui';
 import {
   DIRECTORY_STATUS_LABELS,
   type ArtisanContact, type ArtisanInvitation, type ArtisanTrade,
-  createArtisan, errorMessage, formatPhone, getArtisanContacts, inviteArtisan, removeArtisan,
+  createArtisan, createArtisanLocationLink, errorMessage, formatPhone, getArtisanContacts, inviteArtisan, removeArtisan,
   updateArtisan, whatsappLink,
 } from '@/lib/artisans';
 import { Stars, TradeChips, TradePicker, TradeSelect, VerifiedMark, formatDay } from './artisan-ui';
@@ -37,7 +37,12 @@ export function ArtisanBook() {
   const [trade, setTrade] = useState<ArtisanTrade | ''>('');
   const [editing, setEditing] = useState<ArtisanContact | 'new' | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
-  const [invitation, setInvitation] = useState<{ artisan: ArtisanContact; data: ArtisanInvitation } | null>(null);
+  // Lien à envoyer à l'artisan : accord pour l'annuaire, ou position de l'atelier sur la carte.
+  const [invitation, setInvitation] = useState<{
+    artisan: ArtisanContact;
+    data: ArtisanInvitation;
+    kind: 'consent' | 'location';
+  } | null>(null);
   const [removing, setRemoving] = useState<ArtisanContact | null>(null);
 
   const { data, isLoading, isError, refetch } = useQuery({
@@ -74,11 +79,19 @@ export function ArtisanBook() {
   });
 
   const invite = useMutation({
-    mutationFn: (artisan: ArtisanContact) => inviteArtisan(artisan.id).then((d) => ({ artisan, data: d })),
+    mutationFn: (artisan: ArtisanContact) =>
+      inviteArtisan(artisan.id).then((d) => ({ artisan, data: d, kind: 'consent' as const })),
     onSuccess: (result) => {
       setInvitation(result);
       refresh();
     },
+    onError: (e) => toast.error(errorMessage(e)),
+  });
+
+  const locationLink = useMutation({
+    mutationFn: (artisan: ArtisanContact) =>
+      createArtisanLocationLink(artisan.id).then((d) => ({ artisan, data: d, kind: 'location' as const })),
+    onSuccess: (result) => setInvitation(result),
     onError: (e) => toast.error(errorMessage(e)),
   });
 
@@ -177,6 +190,12 @@ export function ArtisanBook() {
                   </div>
                 )}
                 {a.privateNote && <p className="text-sm italic text-muted-foreground border-l-2 border-secondary pl-2">{a.privateNote}</p>}
+                {a.directoryStatus === 'PUBLIC' && (
+                  <p className="text-xs text-muted-foreground flex items-center gap-1">
+                    <MapPinned className="w-3 h-3" />
+                    {a.locationUpdatedAt ? `Atelier sur la carte (placé le ${formatDay(a.locationUpdatedAt)})` : 'Atelier pas encore sur la carte'}
+                  </p>
+                )}
                 {a.invitationPendingUntil && (
                   <p className="text-xs text-muted-foreground">Invitation envoyée, valable jusqu&apos;au {formatDay(a.invitationPendingUntil)}.</p>
                 )}
@@ -193,6 +212,11 @@ export function ArtisanBook() {
                 {(a.directoryStatus === 'PRIVATE' || a.directoryStatus === 'REFUSED') && (
                   <Button variant="accent" size="sm" loading={invite.isPending && invite.variables?.id === a.id} onClick={() => invite.mutate(a)}>
                     <Send className="w-4 h-4" />Proposer l&apos;annuaire WARAH
+                  </Button>
+                )}
+                {a.directoryStatus === 'PUBLIC' && (
+                  <Button variant="outline" size="sm" loading={locationLink.isPending && locationLink.variables?.id === a.id} onClick={() => locationLink.mutate(a)}>
+                    <MapPinned className="w-4 h-4" />{a.locationUpdatedAt ? 'Lui envoyer le lien pour corriger sa position' : 'Lui demander de placer son atelier'}
                   </Button>
                 )}
               </div>
@@ -254,9 +278,15 @@ export function ArtisanBook() {
       <Dialog open={invitation !== null} onOpenChange={(open) => !open && setInvitation(null)}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>Proposer l&apos;annuaire à {invitation?.artisan.displayName}</DialogTitle>
+            <DialogTitle>
+              {invitation?.kind === 'location'
+                ? `Placer l’atelier de ${invitation.artisan.displayName} sur la carte`
+                : `Proposer l’annuaire à ${invitation?.artisan.displayName ?? ''}`}
+            </DialogTitle>
             <DialogDescription>
-              Envoyez-lui ce message depuis votre WhatsApp. Sa fiche n&apos;apparaîtra dans l&apos;annuaire public que s&apos;il accepte lui-même, en ouvrant le lien (valable 7 jours).
+              {invitation?.kind === 'location'
+                ? "Envoyez-lui ce message depuis votre WhatsApp. C'est lui qui place son atelier, depuis son téléphone, en ouvrant le lien à son atelier (valable 30 jours)."
+                : "Envoyez-lui ce message depuis votre WhatsApp. Sa fiche n'apparaîtra dans l'annuaire public que s'il accepte lui-même, en ouvrant le lien (valable 7 jours)."}
             </DialogDescription>
           </DialogHeader>
           <div className="rounded-lg bg-ds-secondary p-3 text-sm whitespace-pre-wrap break-words">{invitation?.data.message}</div>
