@@ -1316,6 +1316,11 @@ model Artisan {
   suspensionReason     String?
   ratingAverage        Float                  @default(0)
   ratingCount          Int                    @default(0)
+  // Position de l'atelier, envoyée par l'artisan lui-même depuis son
+  // téléphone (lien de position ou page d'accord). Jamais saisie par un tiers.
+  latitude             Float?
+  longitude            Float?
+  locationUpdatedAt    DateTime?              @db.Timestamptz(6)
   userId               String?                @unique
   user                 User?                  @relation("ArtisanAccount", fields: [userId], references: [id], onDelete: SetNull)
   createdById          String

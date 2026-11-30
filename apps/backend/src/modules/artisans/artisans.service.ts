@@ -14,6 +14,11 @@ import {
   ARTISAN_DIRECTORY_NOTICE_TEXT,
   ARTISAN_DIRECTORY_NOTICE_VERSION,
   ARTISAN_INVITATION_TTL_MS,
+  ARTISAN_LOCATION_LINK_TTL_MS,
+  ARTISAN_LOCATION_NOTICE_TEXT,
+  ARTISANS_MAP_MAX_MARKERS,
+  ARTISANS_NEAR_SCAN_LIMIT,
+  PUBLIC_LOCATION_DECIMALS,
 } from '../../common/constants';
 import { signToken, verifyToken } from '../../common/utils/signed-token';
 import { toWhatsappNumber } from '../../common/utils/phone';
@@ -21,14 +26,27 @@ import { CreateArtisanDto } from './dto/create-artisan.dto';
 import { UpdateArtisanDto } from './dto/update-artisan.dto';
 import {
   AdminListArtisansQueryDto,
+  ArtisanMapQueryDto,
   ListArtisansQueryDto,
   ListPublicArtisansQueryDto,
 } from './dto/list-artisans-query.dto';
-import { ArtisanConsentDecisionDto } from './dto/artisan-decisions.dto';
-import { maskPhone, normalizeZone, normalizeZones, shortName } from './artisan-utils';
+import { ArtisanConsentDecisionDto, ArtisanLocationDto } from './dto/artisan-decisions.dto';
+import {
+  LatLng,
+  distanceKm,
+  maskPhone,
+  normalizeZone,
+  normalizeZones,
+  roundDistanceKm,
+  roundLocation,
+  shortName,
+} from './artisan-utils';
 import {
   AdminArtisanView,
   ArtisanConsentView,
+  ArtisanLocationPageView,
+  ArtisanMapLocation,
+  ArtisanMapView,
   ArtisanContactView,
   ArtisanInvitationView,
   PaginatedAdminArtisans,
@@ -39,6 +57,7 @@ import {
 } from './artisans.types';
 
 type InvitationTokenData = { i: string };
+type LocationTokenData = { a: string };
 
 type UsableInvitation = Prisma.ArtisanInvitationGetPayload<{
   include: { artisan: true; createdBy: { select: { firstName: true; lastName: true } } };
@@ -234,6 +253,7 @@ export class ArtisansService {
       invitedBy: shortName(createdBy.firstName, createdBy.lastName),
       expiresAt: invitation.expiresAt,
       notice: { version: ARTISAN_DIRECTORY_NOTICE_VERSION, text: ARTISAN_DIRECTORY_NOTICE_TEXT },
+      locationNotice: ARTISAN_LOCATION_NOTICE_TEXT,
     };
   }
 
@@ -274,6 +294,15 @@ export class ArtisansService {
           directoryStatus: next,
           consentChangedAt: now,
           consentNoticeVersion: ARTISAN_DIRECTORY_NOTICE_VERSION,
+          // Position de l'atelier : seulement si l'artisan accepte, et
+          // seulement celle que son téléphone vient d'envoyer.
+          ...(next === 'PUBLIC' && dto.location
+            ? {
+                latitude: dto.location.latitude,
+                longitude: dto.location.longitude,
+                locationUpdatedAt: now,
+              }
+            : {}),
         },
       });
       await tx.artisanConsentEvent.create({
@@ -291,24 +320,156 @@ export class ArtisansService {
     return { directoryStatus: next };
   }
 
+  // ── Position de l'atelier (carte de l'annuaire) ─────────────────────
+
+  // Lien envoyé à un artisan déjà dans l'annuaire : il l'ouvre depuis son
+  // atelier et son téléphone donne la position. Le lien sert plusieurs fois
+  // pendant 30 jours (corriger ou retirer la position).
+  async createLocationLink(user: AuthenticatedUser, artisanId: string): Promise<ArtisanInvitationView> {
+    const { artisan } = await this.getContactOrThrow(user, artisanId);
+    if (artisan.directoryStatus !== 'PUBLIC') {
+      throw new ConflictException(
+        "L'artisan doit d'abord accepter l'annuaire : envoyez-lui le lien d'accord, il pourra y placer son atelier.",
+      );
+    }
+    const expiresAt = new Date(Date.now() + ARTISAN_LOCATION_LINK_TTL_MS);
+    const token = signToken<LocationTokenData>(
+      { purpose: 'artisan-location', data: { a: artisan.id }, expiresAt },
+      this.secret(),
+    );
+    const url = `${this.frontendUrl()}/artisans/position/${token}`;
+    const inviter = `${user.firstName} ${user.lastName}`.trim();
+    const message =
+      `Bonjour ${artisan.displayName}, c'est ${inviter}. Pour que les propriétaires WARAH ` +
+      `trouvent l'artisan le plus proche de chez eux, vous pouvez placer votre atelier sur la ` +
+      `carte de l'annuaire. Ouvrez ce lien quand vous êtes à votre atelier (valable 30 jours, ` +
+      `vous pourrez corriger ou retirer la position) : ${url}`;
+    const whatsappNumber = toWhatsappNumber(artisan.phone);
+    return {
+      url,
+      expiresAt,
+      message,
+      whatsappUrl: whatsappNumber
+        ? `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(message)}`
+        : null,
+    };
+  }
+
+  async getLocationPage(token: string): Promise<ArtisanLocationPageView> {
+    const { artisan, expiresAt } = await this.getLocationArtisan(token);
+    const point = exactLocation(artisan);
+    return {
+      displayName: artisan.displayName,
+      trades: artisan.trades,
+      zones: artisan.zones,
+      location:
+        point && artisan.locationUpdatedAt ? { ...point, updatedAt: artisan.locationUpdatedAt } : null,
+      expiresAt,
+      notice: ARTISAN_LOCATION_NOTICE_TEXT,
+    };
+  }
+
+  async setLocation(token: string, dto: ArtisanLocationDto): Promise<ArtisanLocationPageView> {
+    const { artisan } = await this.getLocationArtisan(token);
+    // Garde en base : la fiche a pu être retirée de l'annuaire entre-temps.
+    const { count } = await this.prisma.artisan.updateMany({
+      where: { id: artisan.id, directoryStatus: 'PUBLIC' },
+      data: { latitude: dto.latitude, longitude: dto.longitude, locationUpdatedAt: new Date() },
+    });
+    if (count === 0) throw new GoneException("Votre fiche n'est plus dans l'annuaire. Contactez WARAH.");
+    return this.getLocationPage(token);
+  }
+
+  // Retrait demandé par l'artisan : toujours possible, même si la fiche
+  // n'est plus publique.
+  async clearLocation(token: string): Promise<{ cleared: true }> {
+    const data = verifyToken<LocationTokenData>(token, 'artisan-location', this.secret());
+    if (!data || typeof data.a !== 'string') throw new BadRequestException('Lien invalide');
+    await this.prisma.artisan.updateMany({
+      where: { id: data.a },
+      data: { latitude: null, longitude: null, locationUpdatedAt: null },
+    });
+    return { cleared: true };
+  }
+
   // ── Annuaire public ──────────────────────────────────────────────────
 
   // withPhone : seulement pour un propriétaire, un gestionnaire ou l'admin
-  // connecté (ArtisansController) — jamais depuis la route publique.
+  // connecté (ArtisansController) — jamais depuis la route publique. Il
+  // donne aussi la position exacte de l'atelier (arrondie sinon).
   async findAllPublic(query: ListPublicArtisansQueryDto, withPhone = false): Promise<PaginatedPublicArtisans> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const where: Prisma.ArtisanWhereInput = { ...this.artisanFilter(query), directoryStatus: 'PUBLIC' };
+    const orderBy: Prisma.ArtisanOrderByWithRelationInput[] = [
+      { verifiedAt: { sort: 'desc', nulls: 'last' } },
+      { ratingAverage: 'desc' },
+      { displayName: 'asc' },
+    ];
+    const origin = visitorPosition(query);
+
+    if (origin) {
+      // Tri par distance : calculé ici (l'annuaire reste petit), les fiches
+      // sans position passent après, dans l'ordre habituel.
+      const [artisans, total] = await Promise.all([
+        this.prisma.artisan.findMany({ where, orderBy, take: ARTISANS_NEAR_SCAN_LIMIT }),
+        this.prisma.artisan.count({ where }),
+      ]);
+      const sorted = artisans
+        .map((a, index) => ({ summary: toPublicSummary(a, withPhone, origin), index }))
+        .sort((x, y) => compareDistance(x.summary.distanceKm, y.summary.distanceKm) || x.index - y.index)
+        .map(({ summary }) => summary);
+      return { data: sorted.slice((page - 1) * limit, page * limit), page, limit, total };
+    }
+
     const [artisans, total] = await Promise.all([
-      this.prisma.artisan.findMany({
-        where,
-        orderBy: [{ verifiedAt: { sort: 'desc', nulls: 'last' } }, { ratingAverage: 'desc' }, { displayName: 'asc' }],
-        skip: (page - 1) * limit,
-        take: limit,
-      }),
+      this.prisma.artisan.findMany({ where, orderBy, skip: (page - 1) * limit, take: limit }),
       this.prisma.artisan.count({ where }),
     ]);
     return { data: artisans.map((a) => toPublicSummary(a, withPhone)), page, limit, total };
+  }
+
+  // Tous les ateliers placés sur la carte (filtre métier), avec la même
+  // règle de précision que la liste.
+  async findMap(query: ArtisanMapQueryDto, withPhone = false): Promise<ArtisanMapView> {
+    const base: Prisma.ArtisanWhereInput = {
+      directoryStatus: 'PUBLIC',
+      ...(query.trade ? { trades: { has: query.trade } } : {}),
+    };
+    const [artisans, withoutLocation] = await Promise.all([
+      this.prisma.artisan.findMany({
+        where: { ...base, latitude: { not: null }, longitude: { not: null } },
+        orderBy: [{ verifiedAt: { sort: 'desc', nulls: 'last' } }, { ratingAverage: 'desc' }],
+        take: ARTISANS_MAP_MAX_MARKERS,
+        select: {
+          id: true,
+          displayName: true,
+          trades: true,
+          verifiedAt: true,
+          ratingAverage: true,
+          ratingCount: true,
+          latitude: true,
+          longitude: true,
+        },
+      }),
+      this.prisma.artisan.count({ where: { ...base, OR: [{ latitude: null }, { longitude: null }] } }),
+    ]);
+    const markers = artisans.flatMap((a) => {
+      const location = shownLocation(a, withPhone);
+      if (!location) return [];
+      return [
+        {
+          id: a.id,
+          displayName: a.displayName,
+          trades: a.trades,
+          verified: a.verifiedAt !== null,
+          ratingAverage: a.ratingAverage,
+          ratingCount: a.ratingCount,
+          ...location,
+        },
+      ];
+    });
+    return { markers, withoutLocation };
   }
 
   async findOnePublic(id: string, withPhone = false): Promise<PublicArtisanDetail> {
@@ -500,6 +661,19 @@ export class ArtisansService {
     return invitation;
   }
 
+  // Lien de position : l'artisan doit être dans l'annuaire (la carte n'est
+  // que l'annuaire vu autrement).
+  private async getLocationArtisan(token: string): Promise<{ artisan: Artisan; expiresAt: Date }> {
+    const data = verifyToken<LocationTokenData>(token, 'artisan-location', this.secret());
+    if (!data || typeof data.a !== 'string') throw new BadRequestException('Lien invalide');
+    const artisan = await this.prisma.artisan.findUnique({ where: { id: data.a } });
+    if (!artisan) throw new BadRequestException('Lien invalide');
+    if (artisan.directoryStatus !== 'PUBLIC') {
+      throw new GoneException("Votre fiche n'est pas dans l'annuaire : la carte n'est pas disponible.");
+    }
+    return { artisan, expiresAt: tokenExpiry(token) };
+  }
+
   private canEditDetails(user: AuthenticatedUser, artisan: Artisan): boolean {
     return artisan.createdById === user.id && EDITABLE_BY_CREATOR.includes(artisan.directoryStatus);
   }
@@ -522,6 +696,7 @@ export class ArtisansService {
       addedAt: row.createdAt,
       invitationPendingUntil:
         pending && pending.expiresAt.getTime() > Date.now() ? pending.expiresAt : null,
+      locationUpdatedAt: exactLocation(artisan) ? artisan.locationUpdatedAt : null,
     };
   }
 
@@ -539,7 +714,8 @@ function emptyToNull(value: string | undefined): string | null {
   return trimmed ? trimmed : null;
 }
 
-function toPublicSummary(a: Artisan, withPhone: boolean): PublicArtisanSummary {
+function toPublicSummary(a: Artisan, withPhone: boolean, origin?: LatLng): PublicArtisanSummary {
+  const location = shownLocation(a, withPhone);
   return {
     id: a.id,
     displayName: a.displayName,
@@ -549,6 +725,55 @@ function toPublicSummary(a: Artisan, withPhone: boolean): PublicArtisanSummary {
     verified: a.verifiedAt !== null,
     ratingAverage: a.ratingAverage,
     ratingCount: a.ratingCount,
+    location,
+    // Toujours depuis la position MONTRÉE (arrondie pour un visiteur) :
+    // plusieurs requêtes ne permettent pas de retrouver le point exact.
+    distanceKm: location && origin ? roundDistanceKm(distanceKm(origin, location)) : null,
   };
+}
+
+// Fiches placées d'abord (de la plus proche à la plus loin), puis les autres.
+function compareDistance(a: number | null, b: number | null): number {
+  if (a !== null && b !== null) return a - b;
+  if (a !== null) return -1;
+  if (b !== null) return 1;
+  return 0;
+}
+
+function exactLocation(a: { latitude: number | null; longitude: number | null }): LatLng | null {
+  return typeof a.latitude === 'number' && typeof a.longitude === 'number'
+    ? { latitude: a.latitude, longitude: a.longitude }
+    : null;
+}
+
+// Exacte pour un compte connecté, arrondie à environ 1 km pour un visiteur.
+function shownLocation(
+  a: { latitude: number | null; longitude: number | null },
+  exact: boolean,
+): ArtisanMapLocation | null {
+  const point = exactLocation(a);
+  if (!point) return null;
+  if (exact) return { ...point, approximate: false };
+  return { ...roundLocation(point, PUBLIC_LOCATION_DECIMALS), approximate: true };
+}
+
+function visitorPosition(query: { lat?: number; lng?: number }): LatLng | null {
+  if (query.lat === undefined && query.lng === undefined) return null;
+  if (query.lat === undefined || query.lng === undefined) {
+    throw new BadRequestException('Position incomplète : lat et lng vont ensemble.');
+  }
+  return { latitude: query.lat, longitude: query.lng };
+}
+
+// Date d'expiration lue dans un jeton déjà vérifié par verifyToken().
+function tokenExpiry(token: string): Date {
+  try {
+    const encoded = token.split('.')[0] ?? '';
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as { exp?: unknown };
+    if (typeof payload.exp === 'number') return new Date(payload.exp);
+  } catch {
+    // Jeton déjà vérifié par verifyToken() : ne devrait pas arriver.
+  }
+  return new Date(Date.now() + ARTISAN_LOCATION_LINK_TTL_MS);
 }
 

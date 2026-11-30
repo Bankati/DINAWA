@@ -15,6 +15,17 @@
 
 **Numéro caché au public (décision du boss, 2026-11-28)** : l'annuaire public (`/api/public/artisans`) ne renvoie plus le numéro (`phone: null`). Il n'est visible que des propriétaires, gestionnaires et de l'admin connectés, par `GET /api/artisans/annuaire` et `/api/artisans/annuaire/:id`. Ainsi, même si un propriétaire acceptait à la place de l'artisan, le numéro ne serait pas exposé à tout internet. Texte d'accord passé en `artisan-annuaire-v2` (il le dit à l'artisan). Autres pistes étudiées et non retenues pour l'instant : preuve par message WhatsApp de l'artisan contrôlée par l'admin, publication seulement après 2 carnets différents.
 
+**Carte et « le plus proche » (demande du boss, 2026-11-30)** :
+- **Position de l'atelier :** elle est envoyée par l'artisan lui-même depuis son téléphone (GPS du navigateur), jamais saisie par un tiers. Elle est stockée dans `Artisan.latitude`, `longitude` et `locationUpdatedAt` (migration additive `20261130100000_artisan_location`).
+- **Deux façons de l'envoyer :**
+  - une case sur la page d'accord ;
+  - un lien de position `/artisans/position/<jeton>` : usage `artisan-location`, 30 jours, utilisable plusieurs fois pour corriger ou retirer la position. Il est envoyé depuis le carnet, seulement à un artisan déjà PUBLIC.
+- **Pas de suivi « en direct » :** une page web ne peut pas suivre un téléphone en continu. Il faudrait une application installée chez l'artisan.
+- **Précision :** exacte pour les comptes connectés ; arrondie à 0,01° (environ 1 km) pour les visiteurs. Les distances d'un visiteur sont calculées depuis le point arrondi, pour qu'on ne puisse pas retrouver le point exact par triangulation.
+- **« Autour de moi » :** la position du visiteur est envoyée en `lat`/`lng` et n'est jamais enregistrée. Le tri par distance est fait en mémoire (au plus `ARTISANS_NEAR_SCAN_LIMIT` fiches).
+- **Carte :** Leaflet avec les tuiles OpenStreetMap, gratuites et sans clé, avec l'attribution obligatoire. Les points viennent de `GET /api/public/artisans/carte` (arrondis) ou de `GET /api/artisans/annuaire/carte` (exacts, connecté).
+- **Reste à faire :** trier par distance depuis l'adresse du logement en panne. Cela demande d'abord de placer les logements sur la carte.
+
 Modules : `src/modules/artisans/` (carnet, invitation, accord, annuaire, admin) et `src/modules/support-requests/` (pannes, avis, masquage admin). Migration additive `20261127120000_add_artisans_support_requests` (7 tables, 6 enums, aucune table existante modifiée). Pages : `/dashboard|gestionnaire/artisans`, `/dashboard|gestionnaire/pannes`, `/locataire/pannes`, `/artisans` (public), `/artisans/accord/[jeton]`, `/admin/artisans`, `/pannes` (redirection selon le rôle).
 
 ---

@@ -266,6 +266,25 @@ export const THROTTLE_PUBLIC_ARTISANS = { default: { limit: 60, ttl: 60_000 } };
 export const PUBLIC_ARTISANS_MAX_PAGE_SIZE = 20;
 // Page d'accord : quelques essais par minute et par adresse IP.
 export const THROTTLE_ARTISAN_CONSENT = { default: { limit: 10, ttl: 60_000 } };
+// Carte de l'annuaire : position de l'atelier envoyée par l'artisan depuis
+// son téléphone. Le lien de position sert plusieurs fois pendant 30 jours,
+// pour que l'artisan puisse la corriger ou la retirer lui-même.
+export const ARTISAN_LOCATION_LINK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const ARTISAN_LOCATION_NOTICE_TEXT =
+  "La position de mon atelier sera affichée sur la carte de l'annuaire WARAH : " +
+  'précise pour les propriétaires et gestionnaires inscrits, approximative ' +
+  '(à environ 1 km près) pour les autres visiteurs. Je l’envoie depuis mon ' +
+  "atelier, pas depuis mon domicile. Je peux la retirer à tout moment avec ce " +
+  'lien ou en écrivant à WARAH (page Contact).';
+// Positions acceptées : le Togo, avec une marge (frontières comprises).
+export const TOGO_BOUNDS = { minLat: 5.8, maxLat: 11.3, minLng: -0.3, maxLng: 1.9 };
+// Visiteur non connecté : coordonnées arrondies à 0,01° (environ 1 km), et
+// distances calculées depuis ce point arrondi (pas de triangulation possible).
+export const PUBLIC_LOCATION_DECIMALS = 2;
+// Tri « le plus proche » : calculé en mémoire sur au plus ce nombre de fiches.
+export const ARTISANS_NEAR_SCAN_LIMIT = 2000;
+// Carte : nombre maximal de points renvoyés en une fois.
+export const ARTISANS_MAP_MAX_MARKERS = 500;
 export const MAX_PHOTOS_PER_SUPPORT_REQUEST = 5;
 // Pannes encore ouvertes par locataire : au-delà, il doit attendre que le
 // responsable en traite (évite les doublons et les abus).
