@@ -16,7 +16,28 @@ import {
   PaydunyaError,
   PaydunyaService,
 } from '../payments/paydunya.service';
+import { FedapayError, FedapayService } from '../payments/fedapay.service';
 import { ListPayoutsQueryDto } from './dto/list-payouts-query.dto';
+
+// Agrégateur qui envoie un reversement : celui qui a encaissé le loyer (l'argent
+// est sur SON solde). Mêmes trois étapes chez les deux : créer (aucun argent
+// ne bouge), démarrer (argent réel), consulter (source de vérité).
+type DisburseCheck = {
+  status: PaydunyaDisburseStatus;
+  fees: number | null;
+  transactionId: string | null;
+};
+type Disburser = {
+  label: string;
+  create(payout: PayoutWithContext, operator: 'TMONEY' | 'FLOOZ', phone: string): Promise<string>;
+  submit(token: string, payoutId: string): Promise<void>;
+  check(token: string): Promise<DisburseCheck>;
+};
+
+// Refus explicite de l'agrégateur : rien n'est parti.
+function isRefusal(error: unknown): error is PaydunyaError | FedapayError {
+  return error instanceof PaydunyaError || error instanceof FedapayError;
+}
 
 // Code PayDunya « fonds insuffisants » (ou callback injoignable) — voir doc
 // API PUSH. Le seul échec qui exige une action humaine immédiate : rester
@@ -35,6 +56,8 @@ export type PaginatedPayouts = {
     Payout & {
       beneficiary: { id: string; firstName: string; lastName: string; role: string };
       propertyLabel: string;
+      // FEDAPAY = à reverser à la main (voir markSentManually).
+      provider: 'PAYDUNYA' | 'FEDAPAY';
     }
   >;
   page: number;
@@ -68,7 +91,73 @@ export class PayoutsService {
     private readonly paydunya: PaydunyaService,
     private readonly notify: NotifyService,
     private readonly config: ConfigService,
+    private readonly fedapay: FedapayService,
   ) {}
+
+  private readonly paydunyaDisburser: Disburser = {
+    label: 'PayDunya',
+    create: async (payout, operator, phone) =>
+      (
+        await this.paydunya.createDisbursement({
+          amount: payout.amount,
+          operator,
+          phone,
+          callbackUrl: `${this.config.getOrThrow<string>('API_BASE_URL')}/payouts/webhooks/paydunya?payoutId=${payout.id}`,
+        })
+      ).token,
+    submit: async (token, payoutId) => {
+      await this.paydunya.submitDisbursement(token, payoutId);
+    },
+    check: (token) => this.paydunya.checkDisbursementStatus(token),
+  };
+
+  // FedaPay (2026-11-29) : Mixx by Yas seulement (voir process()).
+  private readonly fedapayDisburser: Disburser = {
+    label: 'FedaPay',
+    create: async (payout, _operator, phone) =>
+      (
+        await this.fedapay.createPayout({
+          amount: payout.amount,
+          firstName: payout.beneficiary.firstName,
+          lastName: payout.beneficiary.lastName,
+          phone,
+          payoutId: payout.id,
+        })
+      ).token,
+    submit: async (token) => {
+      await this.fedapay.startPayout(token);
+    },
+    check: (token) => this.fedapay.getPayoutStatus(token),
+  };
+
+  // Qui envoie ce reversement ? null = personne automatiquement (reste
+  // PENDING, à faire à la main par un admin). Loyer encaissé par FedaPay :
+  // FedaPay seulement (jamais PayDunya, l'argent n'est pas sur son solde),
+  // si FEDAPAY_AUTO_PAYOUTS est activé ET le bénéficiaire reçoit sur Mixx by
+  // Yas (seul opérateur togolais des dépôts FedaPay ; Flooz → à la main).
+  private async disburserFor(payoutId: string): Promise<Disburser | null> {
+    const collectedByFedapay = await this.prisma.payout.count({
+      where: { id: payoutId, payment: { provider: 'FEDAPAY' } },
+    });
+    if (collectedByFedapay === 0) {
+      return this.paydunya.isDisburseEnabled() ? this.paydunyaDisburser : this.disabled('PayDunya');
+    }
+    if (!this.fedapay.isPayoutEnabled()) return this.disabled('FedaPay');
+    const mixxBeneficiary = await this.prisma.payout.count({
+      where: { id: payoutId, beneficiary: { payoutOperator: 'TMONEY' } },
+    });
+    return mixxBeneficiary > 0 ? this.fedapayDisburser : null;
+  }
+
+  private disabled(label: string): null {
+    if (!this.warnedDisabled) {
+      this.warnedDisabled = true;
+      this.logger.warn(
+        `[payouts] envoi automatique ${label} désactivé — les reversements restent en attente`,
+      );
+    }
+    return null;
+  }
 
   // Crée le Payout d'un paiement PayDunya confirmé. Idempotent : rejoué par
   // l'événement payment.confirmed ET par le rattrapage du cron, le second
@@ -106,15 +195,8 @@ export class PayoutsService {
   // par le cron de rattrapage et par la relance admin. Ne lève jamais pour un
   // échec d'envoi — il est enregistré sur le Payout (statut, lastError).
   async process(payoutId: string): Promise<void> {
-    if (!this.paydunya.isDisburseEnabled()) {
-      if (!this.warnedDisabled) {
-        this.warnedDisabled = true;
-        this.logger.warn(
-          '[payouts] envoi désactivé (PayDunya non configuré ou mode test) — les reversements restent en attente',
-        );
-      }
-      return;
-    }
+    const disburser = await this.disburserFor(payoutId);
+    if (!disburser) return;
 
     if (!(await this.claim(payoutId))) return;
 
@@ -155,12 +237,7 @@ export class PayoutsService {
         const operator = beneficiary.payoutOperator;
         const phone = normalizedPhone;
 
-        ({ token } = await this.paydunya.createDisbursement({
-          amount: payout.amount,
-          operator,
-          phone,
-          callbackUrl: `${this.config.getOrThrow<string>('API_BASE_URL')}/payouts/webhooks/paydunya?payoutId=${payout.id}`,
-        }));
+        token = await disburser.create(payout, operator, phone);
         // Persisté AVANT submit : si le processus s'arrête juste après, le
         // prochain passage retrouve le jeton et vérifie son statut au lieu
         // d'en créer un second (règle 3).
@@ -171,15 +248,24 @@ export class PayoutsService {
         tokenPersisted = true;
       }
 
-      let check = await this.paydunya.checkDisbursementStatus(token);
+      let check = await disburser.check(token);
 
       if (check.status === 'created') {
         // Seul état où l'argent n'est PAS déjà parti ni en route.
         try {
-          await this.paydunya.submitDisbursement(token, payout.id);
+          await disburser.submit(token, payout.id);
         } catch (error) {
-          if (error instanceof PaydunyaError) {
-            await this.releaseForRetry(payout, error.message, error.code);
+          if (isRefusal(error)) {
+            // Refus explicite : on revérifie quand même avant de jeter le
+            // jeton — si l'envoi a en fait démarré, on le suit au lieu d'en
+            // recréer un (jamais de double envoi).
+            const after = await disburser.check(token).catch(() => null);
+            if (after && after.status !== 'created') {
+              await this.applyStatus(payout, after, disburser.label);
+              return;
+            }
+            const code = error instanceof PaydunyaError ? error.code : undefined;
+            await this.releaseForRetry(payout, error.message, code);
             return;
           }
           // Ambiguïté (timeout, réseau) : peut-être parti, peut-être pas. On
@@ -190,10 +276,10 @@ export class PayoutsService {
           );
           return;
         }
-        check = await this.paydunya.checkDisbursementStatus(token);
+        check = await disburser.check(token);
       }
 
-      await this.applyStatus(payout, check);
+      await this.applyStatus(payout, check, disburser.label);
     } catch (error) {
       if (!tokenPersisted) {
         // Rien n'a pu partir sans jeton : échec sûr, on retentera.
@@ -201,7 +287,7 @@ export class PayoutsService {
         await this.releaseForRetry(payout, this.describe(error), code);
         return;
       }
-      // Jeton connu, statut inconnu (check-status en panne) : reste SENDING,
+      // Jeton connu, statut inconnu (consultation en panne) : reste SENDING,
       // le prochain passage vérifiera — jamais de conclusion hâtive.
       this.logger.error(`[payouts] vérification impossible pour payout=${payout.id}`, error);
     }
@@ -258,6 +344,49 @@ export class PayoutsService {
     return this.prisma.payout.findUniqueOrThrow({ where: { id: payoutId } });
   }
 
+  // Reversement fait à la main par un admin (loyers encaissés par FedaPay,
+  // 2026-11-29 : envoi depuis le tableau de bord FedaPay, Flooz, Mixx ou
+  // PI-SPI). Réservé aux paiements FedaPay : un reversement PayDunya garde
+  // son envoi automatique, pour ne jamais payer deux fois. `reference` = la
+  // référence du transfert, gardée comme preuve.
+  async markSentManually(payoutId: string, reference: string): Promise<Payout> {
+    const payout = await this.prisma.payout.findUnique({
+      where: { id: payoutId },
+      include: PAYOUT_WITH_CONTEXT,
+    });
+    if (!payout) throw new NotFoundException('Reversement introuvable');
+    if (payout.payment.provider !== 'FEDAPAY') {
+      throw new ConflictException(
+        'Seul un loyer encaissé par FedaPay se reverse à la main : celui-ci part automatiquement',
+      );
+    }
+    // En attente d'un envoi automatique (bénéficiaire Mixx, FEDAPAY_AUTO_PAYOUTS
+    // actif) : un envoi à la main en parallèle paierait deux fois. Seul un
+    // échec définitif (FAILED) peut alors être repris à la main.
+    if (payout.status === 'PENDING' && (await this.disburserFor(payoutId)) !== null) {
+      throw new ConflictException(
+        'Ce reversement part automatiquement par FedaPay (Mixx by Yas) : ne l’envoyez pas à la main. S’il échoue, vous pourrez le faire ici.',
+      );
+    }
+
+    const { count } = await this.prisma.payout.updateMany({
+      where: { id: payoutId, status: { in: ['PENDING', 'FAILED'] } },
+      data: {
+        status: 'SUCCESS',
+        completedAt: new Date(),
+        lastError: null,
+        transactionId: `manuel:${reference}`,
+        // Destination annoncée au bénéficiaire : son numéro de réception actuel.
+        operator: payout.beneficiary.payoutOperator,
+        phone: payout.beneficiary.phone,
+      },
+    });
+    if (count === 0) throw new ConflictException('Ce reversement est déjà marqué envoyé');
+
+    await this.notifySuccess(payout);
+    return this.prisma.payout.findUniqueOrThrow({ where: { id: payoutId } });
+  }
+
   async list(query: ListPayoutsQueryDto): Promise<PaginatedPayouts> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -284,6 +413,7 @@ export class PayoutsService {
           role: beneficiary.role,
         },
         propertyLabel: formatPropertyLocation(payment.lease.property),
+        provider: payment.provider,
       })),
       page,
       limit,
@@ -314,7 +444,8 @@ export class PayoutsService {
 
   private async applyStatus(
     payout: PayoutWithContext,
-    check: { status: PaydunyaDisburseStatus; fees: number | null; transactionId: string | null },
+    check: DisburseCheck,
+    label = 'PayDunya',
   ): Promise<void> {
     if (check.status === 'success') {
       const { count } = await this.prisma.payout.updateMany({
@@ -332,9 +463,9 @@ export class PayoutsService {
     }
 
     if (check.status === 'failed') {
-      await this.releaseForRetry(payout, 'PayDunya a signalé un échec du transfert');
+      await this.releaseForRetry(payout, `${label} a signalé un échec du transfert`);
     }
-    // created / pending : en cours chez PayDunya — reste SENDING.
+    // created / pending : en cours chez l'agrégateur — reste SENDING.
   }
 
   // Échec temporaire → nouvelle tentative plus tard (jeton jeté : une reprise

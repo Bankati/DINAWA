@@ -15,7 +15,7 @@ export function PayLinkShell({ children }: { children: ReactNode }) {
         </header>
         {children}
       </div>
-      <p className="payer-legal">Paiement sécurisé par PayDunya · WARAH, gestion locative</p>
+      <p className="payer-legal">Paiement Mobile Money sécurisé · WARAH, gestion locative</p>
     </main>
   );
 }

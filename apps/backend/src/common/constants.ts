@@ -237,6 +237,7 @@ export const PAYOUT_RETRY_DELAYS_MS = [2, 10, 30, 120].map((minutes) => minutes 
 // redéploiement) : le cron vérifie son statut chez PayDunya au lieu d'attendre.
 export const PAYOUT_STALE_SENDING_MS = 5 * 60 * 1000;
 // Minimum accepté par PayDunya pour une facture Checkout (erreur 4003 en deçà).
+// Gardé aussi pour FedaPay, dont la doc ne donne pas de minimum.
 export const PAYDUNYA_MIN_INVOICE_FCFA = 200;
 
 // PATCH /profile : peut porter un mot de passe (confirmation requise pour
